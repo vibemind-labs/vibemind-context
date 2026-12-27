@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -88,6 +89,13 @@ def test_karte_am_hauptbaum_kennt_nur_dateien_des_hauptzweigs(welt):
     assert graph.commit_aussen == _sha(welt.aussen)
 
 
+def test_hinweis_nennt_head_ohne_hauptzweig(welt):
+    _git(welt.sub, "remote", "set-head", "origin", "-d")
+    hb = _hb(welt)
+    assert hb.quelle["sub"] == "head"
+    assert karte(welt.konfig, _einst(welt.konfig), hb)[1] == f"HEAD {_sha(welt.sub)[:7]}"
+
+
 def test_ketten_und_ereignisse_kommen_aus_dem_hauptbaum(welt):
     """Wie beim Loop: Hops aus dem committeten docs/graph/graph.json, Ereignisse frisch gelesen."""
     basis = Graph()
@@ -116,14 +124,46 @@ def test_zweiter_aufruf_gleicher_commits_baut_nicht_neu(welt, bauten):
     assert len(_speicher(welt.konfig)) == 1
 
 
-def test_neuer_commit_baut_neu_und_ersetzt_die_alte_datei(welt, bauten):
+def test_commit_aussen_ohne_neuen_basis_graph_baut_nicht_neu(welt, bauten):
+    """Die Commits des Loops im aeusseren Repo betreffen den Space nicht."""
     e, hb = _einst(welt.konfig), _hb(welt)
     karte(welt.konfig, e, hb)
-    alt = _speicher(welt.konfig)
     _commit(welt.aussen, "README.md", "neu\n")
+    hb2 = _hb(welt)
+    assert hb2.commits[""] != hb.commits[""] and hb2.commits["sub"] == hb.commits["sub"]
+    assert karte(welt.konfig, e, hb2)[1] == f"Hauptzweig {welt.sha_origin_main[:7]}"
+    assert bauten == [["a"]]
+
+
+def test_neuer_basis_graph_baut_neu(welt, bauten):
+    """Neue Ketten-Hops kommen an, auch wenn sich am Space nichts aendert; fehlend zaehlt als eigener Stand."""
+    e = _einst(welt.konfig)
     karte(welt.konfig, e, _hb(welt))
-    assert len(bauten) == 2
+    for commit in ("c" * 40, "d" * 40):
+        _loop_graph(welt, commit)
+        _git(welt.aussen, "add", "docs")
+        _git(welt.aussen, "commit", "-q", "-m", "graph")
+        karte(welt.konfig, e, _hb(welt))
+    assert len(bauten) == 3 and len(_speicher(welt.konfig)) == 1
+
+
+def test_neuer_commit_im_repo_des_space_baut_neu_und_ersetzt_die_alte_datei(welt, bauten):
+    e = _einst(welt.konfig)
+    karte(welt.konfig, e, _hb(welt))
+    alt = _speicher(welt.konfig)
+    neu = _commit(welt.gegenstelle, "zweit.py", "def zweit():\n    return 3\n")
+    graph, hinweis = karte(welt.konfig, e, bereitstellen(welt.konfig, jetzt=JETZT + timedelta(minutes=31)))
+    assert len(bauten) == 2 and "sub/zweit.py" in _dateien(graph) and hinweis == f"Hauptzweig {neu[:7]}"
     assert len(_speicher(welt.konfig)) == 1 and _speicher(welt.konfig) != alt
+
+
+def test_neue_fassung_der_extraktoren_baut_neu(welt, bauten, monkeypatch):
+    e, hb = _einst(welt.konfig), _hb(welt)
+    karte(welt.konfig, e, hb)
+    assert karte_modul.KARTEN_FASSUNG == "1"
+    monkeypatch.setattr(karte_modul, "KARTEN_FASSUNG", "2")
+    karte(welt.konfig, e, hb)
+    assert len(bauten) == 2
 
 
 def test_andere_space_liste_ist_eine_andere_karte(welt, bauten):

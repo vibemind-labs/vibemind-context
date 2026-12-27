@@ -5,8 +5,10 @@ Ereignisse, aber aus dem Hauptbaum und nur fuer die Spaces des Aufbau-Schritts. 
 kommen aus dem im Hauptbaum committeten `docs/graph/graph.json` (so rekonstruiert auch der Loop ohne Vollgraph); fehlt
 es, enthaelt die Karte nur die gebauten Spaces.
 
-Die Karte liegt nur lokal: `aufbau-karte-<hash>.json` im lokalen Ordner des Loops, der Hash deckt die Commits aller
-Repos des Hauptbaums und die Space-Liste. Es bleibt nur die zuletzt gebaute. Aufrufer halten die Sperre des Loops.
+Die Karte liegt nur lokal: `aufbau-karte-<hash>.json` im lokalen Ordner des Loops. Der Hash deckt die Space-Liste, den
+Commit jedes Repos, in dem einer dieser Spaces liegt, den Inhalt des Basis-Graphs und `KARTEN_FASSUNG`; andere Commits
+im aeusseren Repo (auch die des Loops) bauen nicht neu. Es bleibt nur die zuletzt gebaute. Aufrufer halten die Sperre
+des Loops.
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import ctypes
 import hashlib
 import json
 import sys
-from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -32,23 +33,31 @@ from .hauptbaum import Hauptbaum
 __all__ = ["karte", "neu_bauen", "speicher_spitze_mb"]
 
 DATEI = "aufbau-karte-"
+KARTEN_FASSUNG = "1"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren aendert
 KEINE_KARTE = "keine Karte verfügbar"
 
 
+def _repo_von(hb: Hauptbaum, space: str) -> str:
+    """Innerstes Repo (repo-relativ, "" = aussen), in dem die Wurzel des Space liegt."""
+    wurzel = hb.konfig.spaces[space].wurzel
+    return max((r for r in hb.commits if r and f"{wurzel}/".startswith(f"{r}/")), key=len, default="")
+
+
 def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
-    schluessel = json.dumps([hb.commits, sorted(set(e.spaces))], sort_keys=True)
+    spaces = sorted(set(e.spaces))
+    basis = hb.wurzel / GRAPH_JSON
+    schluessel = json.dumps({
+        "fassung": KARTEN_FASSUNG, "spaces": spaces,
+        "commits": {r: hb.commits[r] for r in (_repo_von(hb, n) for n in spaces)},
+        "basis": hashlib.sha256(basis.read_bytes()).hexdigest() if basis.is_file() else "fehlt",
+    }, sort_keys=True)
     return lokaler_ordner(konfig) / f"{DATEI}{hashlib.sha256(schluessel.encode('utf-8')).hexdigest()[:12]}.json"
 
 
-def _commit_von(commits: Mapping[str, str], pfad: str) -> str:
-    """Commit des innersten Repos, in dem der repo-relative `pfad` liegt."""
-    return commits[max((r for r in commits if r and f"{pfad}/".startswith(f"{r}/")), key=len, default="")]
-
-
 def _hinweis(e: AufbauEinstellung, hb: Hauptbaum) -> str:
-    """Commit des Repos, in dem der Space liegt; bei Spaces aus mehreren Repos alle, ohne Space der aeussere."""
-    commits = [_commit_von(hb.commits, hb.konfig.spaces[n].wurzel) for n in sorted(set(e.spaces))]
-    return f"Hauptzweig {', '.join(c[:7] for c in dict.fromkeys(commits or [hb.commits['']]))}"
+    """Stand des Repos, in dem der erste Space liegt (ohne Space: aussen)."""
+    repo = _repo_von(hb, e.spaces[0]) if e.spaces else ""
+    return f"{'Hauptzweig' if hb.quelle.get(repo) == 'hauptzweig' else 'HEAD'} {hb.commits[repo][:7]}"
 
 
 def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> Graph:
@@ -60,7 +69,7 @@ def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> Graph:
     datei = hb.wurzel / GRAPH_JSON
     basis = Graph.laden(datei) if datei.is_file() else None
     sql_defs = sql_ex.sql_definitionen(mess)[0]
-    manifeste = {n: korpus.manifest_bauen(mess.spaces[n], mess, _commit_von(hb.commits, mess.spaces[n].wurzel))
+    manifeste = {n: korpus.manifest_bauen(mess.spaces[n], mess, hb.commits[_repo_von(hb, n)])
                  for n in spaces}
     graph, _ = bauen.graph_bauen(mess, spaces, basis, manifeste, sql_defs=sql_defs,
                                  commit_aussen=hb.commits[""], commit_sub=hb.commits.get(SUBMODUL, ""))
@@ -110,8 +119,9 @@ def _karte_des_loops(konfig: Konfig) -> tuple[Graph, str]:
 
 
 def karte(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> tuple[Graph, str]:
-    """(Karte, Stand-Hinweis fuer die Seiten): `Hauptzweig <sha7>` oder `Stand des Loops <sha7>`. Wirft nie: scheitert
-    der Bau am Hauptbaum, gilt die Karte des Loops, ohne sie ein leerer Graph mit `KEINE_KARTE`."""
+    """(Karte, Stand-Hinweis fuer die Seiten): `Hauptzweig <sha7>`, `HEAD <sha7>` (Repo ohne Hauptzweig der
+    Gegenstelle) oder `Stand des Loops <sha7>`. Wirft nie: scheitert der Bau am Hauptbaum, gilt die Karte des Loops,
+    ohne sie ein leerer Graph mit `KEINE_KARTE`."""
     if e.karte == "hauptzweig":
         try:
             graph = _gemerkt(_pfad(konfig, e, hb))
