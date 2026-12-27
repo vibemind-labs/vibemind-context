@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -10,6 +11,9 @@ from doku_vm import VORLAGE
 
 from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
 from selbstbild.doku.konfig import Konfig, KonfigFehler, aus_regeln
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "aufbau_regeln" / "selbstbild.yaml"
+STUFE7 = Path(__file__).resolve().parents[3] / "docs" / "selbstbild" / "STUFE7.md"
 
 
 def _laden(tmp_path: Path, aufbau: str | None = None) -> Konfig:
@@ -132,3 +136,25 @@ def test_ungueltiger_repo_pfad_ist_konfigfehler(tmp_path, pfad):
 def test_zweige_ist_eine_zuordnung_von_texten(tmp_path, wert):
     with pytest.raises(KonfigFehler, match="aufbau.zweige"):
         _laden(tmp_path, wert)
+
+
+# ---------- Vorlage fuer die Regeldatei (Task 11) ----------
+
+def _aufbau_zeilen(datei: Path) -> list[str]:
+    zeilen = (z.strip() for z in datei.read_text(encoding="utf-8").splitlines())
+    return [z for z in zeilen if z.startswith("aufbau: {")]
+
+
+def test_regeldatei_mit_aufbau_block_laedt(tmp_path):
+    shutil.copy(FIXTURE, tmp_path / "selbstbild.yaml")
+    konfig = aus_regeln(tmp_path)
+    e = einstellung(konfig)
+    assert e.spaces == ("sales-claw",) and set(e.spaces) <= set(konfig.spaces)
+    assert e.aktiv is False
+    assert e.reserve == 100
+
+
+def test_schnipsel_in_stufe7_ist_der_getestete_block():
+    schnipsel = _aufbau_zeilen(STUFE7)
+    assert len(schnipsel) == 1
+    assert schnipsel == _aufbau_zeilen(FIXTURE)
