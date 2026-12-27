@@ -5,7 +5,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -22,7 +24,7 @@ from selbstbild.doku import __main__ as cli
 from selbstbild.doku import konfig as konfig_modul
 from selbstbild.doku import stand as st
 from selbstbild.doku import tick as tk
-from selbstbild.doku import umschreiben
+from selbstbild.doku import judge, umschreiben
 from selbstbild.doku.aufbau import hauptbaum, lauf, seiten, speicher, stoerungen
 from selbstbild.doku.aufbau.lauf import AufbauErgebnis, schritt
 from selbstbild.doku.konfig import Konfig
@@ -570,6 +572,27 @@ def test_stoerung_bei_einer_stufe_ist_kein_fehlversuch(welt):
         assert (erg.stufen, erg.abbruch, len(welt.modell.prompts)) == (0, "aufruf:exit:1", 3 + n)
     assert all(e.fehlversuche == 0 for e in welt.stand("_stufen").values())
     assert welt.modell.stufen == ["Bereich kern im Space a", "Bereich rand im Space a", "Bereich kern im Space a"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="der Ersatz fuer claude ist eine .cmd-Datei")
+def test_haengender_enkel_haelt_den_schritt_nicht_auf(welt, tmp_path, monkeypatch):
+    """Mit der Vorgabe `subprocess.run` (so ruft auch der Tick) endet bei Zeitueberschreitung der ganze Prozessbaum: ein
+    Enkel, der die Ausgabe-Pipes erbt, hielte `subprocess.run` sonst fest."""
+    befehl = tmp_path / "claude.cmd"
+    befehl.write_text(f'@"{sys.executable}" -c "import time; time.sleep(25)"\n', encoding="utf-8")
+    welt.konfig = dataclasses.replace(welt.konfig, claude_bin=befehl)
+    monkeypatch.setattr(judge, "TIMEOUT_S", 2)
+    dauern: list[float] = []
+    monkeypatch.setattr(welt.budget, "buchen", lambda _agent, ergebnis, dauer_s, **_: dauern.append(dauer_s))
+    assert schritt(welt.konfig, jetzt=ABEND, laufzeit=subprocess.run, budget=welt.budget).abbruch == "aufruf:timeout"
+    assert len(dauern) == 1 and dauern[0] < 15
+
+
+def test_vorgabe_gibt_prompt_und_antwort_weiter(welt, monkeypatch):
+    """Der Laeufer mit Baumende bekommt denselben Aufruf wie `subprocess.run`."""
+    monkeypatch.setattr(lauf, "run_mit_baumende", welt.modell)
+    erg = schritt(welt.konfig, jetzt=ABEND, budget=welt.budget)
+    assert (erg.beschrieben, erg.stufen, erg.abbruch) == (3, 4, None) and len(welt.modell.prompts) == 7
 
 
 # ---------- Stufen warten und behalten ihren Text ----------

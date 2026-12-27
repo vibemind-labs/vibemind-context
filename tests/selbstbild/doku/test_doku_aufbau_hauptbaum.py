@@ -87,7 +87,8 @@ def repos(tmp_path, monkeypatch) -> Repos:
     (aussen / "config" / "doku_loop.yaml").write_text(yaml.safe_dump(roh, allow_unicode=True), encoding="utf-8")
     _git(aussen, "add", "-A")
     _git(aussen, "commit", "-q", "-m", "start")
-    konfig = dataclasses.replace(konfig_modul.laden(aussen / "config" / "doku_loop.yaml"), repo=aussen)
+    konfig = dataclasses.replace(konfig_modul.laden(aussen / "config" / "doku_loop.yaml"), repo=aussen,
+                                 aufbau={"spaces": ["a"]})
     return Repos(konfig, aussen, sub, gegenstelle, _sha(gegenstelle))
 
 
@@ -413,3 +414,103 @@ def test_eingestellter_zweig_laesst_den_echten_checkout_unberuehrt(repos):
     vorher = (_zustand(repos.aussen), _zustand(repos.sub))
     bereitstellen(repos.konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
     assert (_zustand(repos.aussen), _zustand(repos.sub)) == vorher
+
+
+# ---------- Umfang und Grenze des Holens (Schluss-Fix 4) ----------
+
+@pytest.fixture
+def viele(repos: Repos, tmp_path: Path) -> Repos:
+    """Dazu `sub/innen` (im Space `a`), `fremd` (in keinem Space, ein Commit weiter als sein Hauptzweig) und eine
+    Gegenstelle fuer `aussen`."""
+    innen = _neu(tmp_path / "q_innen", "i.py", "I = 1\n")
+    _git(repos.sub, "submodule", "add", "-q", str(innen), "innen")
+    _git(repos.sub, "commit", "-q", "-m", "innen")
+    fremd = _neu(tmp_path / "q_fremd", "f.py", "F = 1\n")
+    _git(repos.aussen, "submodule", "add", "-q", str(fremd), "fremd")
+    _git(repos.aussen, "commit", "-q", "-m", "fremd")
+    _einrichten(repos.aussen / "fremd")
+    _commit(repos.aussen / "fremd", "lokal.py", "L = 1\n")
+    _git(tmp_path, "clone", "-q", "--bare", str(repos.aussen), str(tmp_path / "aussen.git"))
+    _git(repos.aussen, "remote", "add", "origin", str(tmp_path / "aussen.git"))
+    _git(repos.aussen, "fetch", "-q", "origin")
+    for repo in (repos.aussen, repos.sub / "innen", repos.aussen / "fremd"):
+        _git(repo, "remote", "set-head", "origin", "-a")
+    return repos
+
+
+def _repo_von(r: Repos, argv: list[str]) -> str:
+    """Repo-relativer Pfad des Holbefehls ("" = aussen)."""
+    rel = Path(argv[argv.index("-C") + 1]).resolve().relative_to(r.aussen.resolve()).as_posix()
+    return "" if rel == "." else rel
+
+
+def _stempel(r: Repos) -> dict[str, str]:
+    wurzel = hauptbaum._wurzel(r.konfig)
+    return hauptbaum._stempel_lesen(wurzel.with_name(f"{wurzel.name}.geholt.json"))
+
+
+def test_geholt_werden_nur_aussen_und_die_repos_der_spaces(viele):
+    laufzeit = Zaehler()
+    hb = bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=laufzeit)
+    assert sorted(_repo_von(viele, a) for a in laufzeit.aufrufe) == ["", "sub", "sub/innen"]
+    assert hb.quelle == {"": "hauptzweig", "sub": "hauptzweig", "sub/innen": "hauptzweig", "fremd": "head"}
+    assert hb.commits["fremd"] == _sha(viele.aussen / "fremd") and (hb.wurzel / "fremd" / "lokal.py").is_file()
+
+
+def test_eingestellter_zweig_wird_auch_ausserhalb_der_spaces_geholt(viele):
+    laufzeit = Zaehler()
+    hb = bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=laufzeit, zweige={"fremd": "main"})
+    assert sorted(_repo_von(viele, a) for a in laufzeit.aufrufe) == ["", "fremd", "sub", "sub/innen"]
+    assert hb.quelle["fremd"] == "zweig"
+
+
+def test_space_unterhalb_eines_repos_holt_dieses_repo(viele):
+    """Der Parameter `spaces` ersetzt die Einstellung; ein unbekannter Name holt nichts."""
+    konfig = dataclasses.replace(
+        viele.konfig, spaces={"b": dataclasses.replace(viele.konfig.spaces["a"], wurzel="fremd/tief/unten")})
+    laufzeit = Zaehler()
+    bereitstellen(konfig, jetzt=JETZT, laufzeit=laufzeit, spaces=("b", "gibtsnicht"))
+    assert sorted(_repo_von(viele, a) for a in laufzeit.aufrufe) == ["", "fremd"]
+
+
+def test_zeitstempel_steht_gleich_nach_jedem_holen(viele):
+    """Das erste Repo haengt bis zur Zeitgrenze, das zweite gelingt, beim dritten stirbt der Lauf: die beiden
+    ersten kommen beim naechsten Mal nicht wieder dran."""
+    geholt: list[str] = []
+
+    def stirbt_beim_dritten(argv: list[str], **kw: Any) -> Any:
+        geholt.append(_repo_von(viele, argv))
+        if len(geholt) == 1:
+            raise subprocess.TimeoutExpired(argv, 1)
+        if len(geholt) == 3:
+            raise KeyboardInterrupt
+        return subprocess.run(argv, **kw)
+
+    with pytest.raises(KeyboardInterrupt):
+        bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=stirbt_beim_dritten)
+    assert set(_stempel(viele)) == set(geholt[:2])
+    laufzeit = Zaehler()
+    bereitstellen(viele.konfig, jetzt=JETZT + timedelta(minutes=5), laufzeit=laufzeit)
+    assert [_repo_von(viele, a) for a in laufzeit.aufrufe] == geholt[2:]
+
+
+def test_gesamtgrenze_des_holens_und_die_uebrigen_zuerst(viele):
+    """Zwei stumme Gegenstellen brauchen die Grenze auf. Die zweite hatte nicht ihre volle Zeit und zaehlt deshalb nicht
+    als Versuch; sie und das dritte Repo kommen im naechsten Aufruf zuerst, auch wenn wieder alle faellig sind."""
+    assert hauptbaum.HOLEN_GESAMT_S == 150
+    zeit, versucht = [0.0], []
+
+    def stumm(argv: list[str], *, timeout: float, **_: Any) -> Any:
+        versucht.append(_repo_von(viele, argv))
+        zeit[0] += timeout
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    hb = bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=stumm, uhr=lambda: zeit[0])
+    assert zeit[0] == 150 and len(versucht) == 2 and hb.geholt is False
+    assert hb.quelle["sub"] == "hauptzweig" and hb.commits["sub"] == viele.sha_origin_main  # letzter bekannter Stand
+    assert set(_stempel(viele)) == {versucht[0]}
+    laufzeit = Zaehler()
+    hb = bereitstellen(viele.konfig, jetzt=JETZT + timedelta(minutes=31), laufzeit=laufzeit)
+    reihe = [_repo_von(viele, a) for a in laufzeit.aufrufe]
+    assert reihe[0] == versucht[1] and reihe[2] == versucht[0] and set(reihe) == {"", "sub", "sub/innen"}
+    assert hb.geholt is True

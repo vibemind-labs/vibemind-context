@@ -15,6 +15,11 @@ Neben dem Messbaum liegen im lokalen Ordner des Loops:
 - `hauptbaum-<hash>.json`        ihr Zustand
 - `hauptbaum-<hash>.geholt.json` letzter Holversuch (repo-relativer Pfad -> Zeit; eingestellter Zweig: `<pfad>:<zweig>`)
 
+Geholt und auf ihren Bezugszweig gestellt werden nur das aeussere Repo, die Repos der gewaehlten Spaces
+(`repos_der_wurzeln`) und die in `zweige` genannten; jedes andere Repo steht im Baum auf dem `HEAD` seines Checkouts. Ein
+Aufruf holt hoechstens `HOLEN_GESAMT_S` lang; was uebrig bleibt, behaelt seinen letzten bekannten Stand und kommt beim
+naechsten Mal zuerst.
+
 Der echte Checkout wird nur gelesen und geholt (`git fetch origin <zweig> --no-tags`, je Zweig hoechstens alle 30
 Minuten): kein Auschecken, kein Bewegen eines Zweigs, kein Schreiben in den Arbeitsbaum. Welche Submodule es gibt,
 bestimmt wie beim Messbaum der `HEAD` der echten Checkouts.
@@ -23,8 +28,10 @@ bestimmt wie beim Messbaum der `HEAD` der echten Checkouts.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -37,11 +44,13 @@ from ..prozesse import run_mit_baumende
 from ..stand import _atomar, lokaler_ordner, repo_schluessel
 from .einstellung import einstellung
 
-__all__ = ["Hauptbaum", "abweichung", "bereitstellen", "geaenderte", "hauptzweig"]
+__all__ = ["Hauptbaum", "abweichung", "bereitstellen", "geaenderte", "hauptzweig", "repo_der_wurzel",
+           "repos_der_wurzeln"]
 
 FERN = "refs/remotes/"
 HOLEN_ABSTAND = timedelta(minutes=30)
-HOLEN_TIMEOUT_S = 120
+HOLEN_TIMEOUT_S = 120  # je Repo
+HOLEN_GESAMT_S = 150  # je Aufruf von `bereitstellen`: die Sperre des Loops gilt nach 30 Minuten als verwaist
 # Beim Holen weder verschachtelte Submodule mitholen noch den Objektspeicher aufraeumen
 NUR_HOLEN = ("-c", "fetch.recurseSubmodules=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
 OHNE_NACHFRAGE = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
@@ -53,7 +62,7 @@ class Hauptbaum:
     wurzel: Path
     commits: dict[str, str]  # repo-relativer Pfad ("" = aussen) -> ausgecheckter Commit
     quelle: dict[str, str]  # repo-relativer Pfad -> "hauptzweig" | "zweig" (eingestellt) | "head"
-    geholt: bool  # dieser Aufruf hat geholt, und kein Holen ist gescheitert
+    geholt: bool  # dieser Aufruf hat geholt, kein Holen ist gescheitert und keines der Zeit wegen ausgefallen
     zweige: tuple[tuple[str, str], ...] = ()  # nur Repos mit eingestelltem Zweig: (repo-relativer Pfad, Zweigname)
 
 
@@ -72,6 +81,22 @@ def _commit(checkout: Path, name: str, timeout: int) -> str | None:
     return _git_text(checkout, "rev-parse", "--verify", "-q", f"{name}^{{commit}}", timeout=timeout) or None
 
 
+# ---------- Repos der Spaces ----------
+
+def repo_der_wurzel(repos: Iterable[str], wurzel: str) -> str:
+    """Innerstes Repo (repo-relativ, "" = aussen), in dem die Space-Wurzel liegt."""
+    return max((r for r in repos if r and f"{wurzel}/".startswith(f"{r}/")), key=len, default="")
+
+
+def repos_der_wurzeln(repos: Collection[str], wurzeln: Iterable[str]) -> set[str]:
+    """Je Space-Wurzel das Repo, in dem sie liegt, und alle Repos darunter."""
+    aus: set[str] = set()
+    for wurzel in wurzeln:
+        praefix = "" if wurzel in ("", ".") else f"{wurzel}/"
+        aus |= {repo_der_wurzel(repos, wurzel), *(r for r in repos if r and r.startswith(praefix))}
+    return aus
+
+
 # ---------- Holen ----------
 
 def _stempel_lesen(pfad: Path) -> dict[str, str]:
@@ -82,13 +107,17 @@ def _stempel_lesen(pfad: Path) -> dict[str, str]:
     return {k: v for k, v in daten.items() if isinstance(v, str)} if isinstance(daten, dict) else {}
 
 
-def _faellig(zuletzt: str | None, jetzt: datetime) -> bool:
-    """Kein, ein unlesbarer oder ein in der Zukunft liegender Zeitstempel -> holen."""
+def _alter_s(zuletzt: str | None, jetzt: datetime) -> float:
+    """Sekunden seit dem Zeitstempel; unendlich ohne ihn, wenn er unlesbar ist oder in der Zukunft liegt."""
     try:
         alter = jetzt.timestamp() - datetime.fromisoformat(zuletzt or "").timestamp()
     except (ValueError, OSError, OverflowError):
-        return True
-    return not 0 <= alter < HOLEN_ABSTAND.total_seconds()
+        return math.inf
+    return alter if alter >= 0 else math.inf
+
+
+def _faellig(zuletzt: str | None, jetzt: datetime) -> bool:
+    return _alter_s(zuletzt, jetzt) >= HOLEN_ABSTAND.total_seconds()
 
 
 def _hol_argumente(name: str, *, eingestellt: bool) -> tuple[str, ...]:
@@ -100,12 +129,12 @@ def _hol_argumente(name: str, *, eingestellt: bool) -> tuple[str, ...]:
     return f"refs/heads/{name}:{FERN}origin/{name}", "--no-tags", "--force"
 
 
-def _holen(checkout: Path, was: tuple[str, ...], hooks: Path, laufzeit: Callable[..., Any]) -> bool:
+def _holen(checkout: Path, was: tuple[str, ...], hooks: Path, laufzeit: Callable[..., Any], timeout: float) -> bool:
     """Nur den einen Zweig holen (`was` aus `_hol_argumente`), ohne Hooks, LFS und Nachfragen; jeder Fehler -> False."""
     argv = ["git", *OHNE_LFS, *NUR_HOLEN, "-c", f"core.hooksPath={hooks}", "-C", str(checkout),
             "fetch", "origin", *was]
     try:
-        lauf = laufzeit(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=HOLEN_TIMEOUT_S,
+        lauf = laufzeit(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                         env={**_umgebung(), **OHNE_NACHFRAGE})
     except (OSError, subprocess.SubprocessError):
         return False
@@ -113,29 +142,43 @@ def _holen(checkout: Path, was: tuple[str, ...], hooks: Path, laufzeit: Callable
 
 
 def _alle_holen(auftraege: Mapping[str, tuple[Path, tuple[str, ...]]], stempel: Path, hooks: Path,
-                jetzt: datetime, laufzeit: Callable[..., Any]) -> bool:
-    """Faellige Auftraege (Schluessel im Zeitstempel -> Checkout, Hol-Argumente) ausfuehren. Auch ein gescheiterter
-    Versuch zaehlt fuer den Abstand (sonst kostete eine nicht erreichbare Gegenstelle jeden Tick die volle
-    Wartezeit)."""
+                jetzt: datetime, laufzeit: Callable[..., Any], uhr: Callable[[], float]) -> bool:
+    """Faellige Auftraege (Schluessel im Zeitstempel -> Checkout, Hol-Argumente) ausfuehren, der am laengsten nicht
+    geholte zuerst, zusammen hoechstens `HOLEN_GESAMT_S`. Der Zeitstempel steht gleich nach jedem Holen auf der Platte,
+    damit ein abgebrochener Lauf nicht von vorn beginnt. Auch ein gescheiterter Versuch zaehlt fuer den Abstand (sonst
+    kostete eine nicht erreichbare Gegenstelle jeden Tick die volle Wartezeit), ausser die Gesamtgrenze hat ihn
+    verkuerzt."""
+    ende = uhr() + HOLEN_GESAMT_S
     zeiten = _stempel_lesen(stempel)
-    faellig = [k for k in auftraege if _faellig(zeiten.get(k), jetzt)]
-    if not faellig:
-        return False
-    ergebnisse = [_holen(*auftraege[k], hooks, laufzeit) for k in faellig]
+    faellig = sorted((k for k in auftraege if _faellig(zeiten.get(k), jetzt)),
+                     key=lambda k: -_alter_s(zeiten.get(k), jetzt))
     # junge Zeiten anderer Zweige bleiben (Messbefehl mit eigenen Zweigen); abgelaufene sagen nichts mehr
-    neu = {k: z for k, z in zeiten.items() if not _faellig(z, jetzt)} | {k: jetzt.isoformat() for k in faellig}
-    _atomar(stempel, json.dumps(neu, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
-    return all(ergebnisse)
+    zeiten = {k: z for k, z in zeiten.items() if not _faellig(z, jetzt)}
+    alle = bool(faellig)
+    for k in faellig:
+        rest = ende - uhr()
+        if rest <= 0:
+            return False
+        geklappt = _holen(*auftraege[k], hooks, laufzeit, min(HOLEN_TIMEOUT_S, rest))
+        if not geklappt and rest < HOLEN_TIMEOUT_S and uhr() >= ende:
+            return False
+        alle = alle and geklappt
+        zeiten[k] = jetzt.isoformat()
+        _atomar(stempel, json.dumps(zeiten, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+    return alle
 
 
 # ---------- Baum ----------
 
 def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = run_mit_baumende,
-                  zweige: Mapping[str, str] | None = None) -> Hauptbaum:
-    """Hauptbaum auf den Hauptzweig jedes Checkouts bringen (ohne `origin/HEAD`: dessen `HEAD`). Scheitert das Holen,
-    gilt der letzte bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die Vorgabe beendet bei Zeitueberschreitung
-    den ganzen Prozessbaum. `zweige` (geprueft wie `doku.aufbau.zweige`) ersetzt die Einstellung ganz. Wirft
-    `MessbaumFehler`, auch wenn ein eingestellter Zweig oder sein Repo fehlt; der Baum bleibt dann, wie er war."""
+                  zweige: Mapping[str, str] | None = None, spaces: Iterable[str] | None = None,
+                  uhr: Callable[[], float] = time.monotonic) -> Hauptbaum:
+    """Hauptbaum bereitstellen: das aeussere Repo und die Repos der Spaces auf ihrem Hauptzweig (ohne `origin/HEAD`:
+    `HEAD`), die uebrigen auf dem `HEAD` ihres Checkouts. Scheitert das Holen oder reicht die Zeit nicht, gilt der letzte
+    bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die Vorgabe beendet bei Zeitueberschreitung den ganzen
+    Prozessbaum; `uhr` misst die Gesamtgrenze. `zweige` (geprueft wie `doku.aufbau.zweige`) und `spaces` ersetzen die
+    Einstellung ganz; ein nicht konfigurierter Space zaehlt nicht. Wirft `MessbaumFehler`, auch wenn ein eingestellter
+    Zweig oder sein Repo fehlt; der Baum bleibt dann, wie er war."""
     repo = Path(konfig.repo)
     wurzel = _wurzel(konfig)
     _wurzel_pruefen(wurzel, repo)
@@ -146,18 +189,22 @@ def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., An
     subs, leer = submodule_finden(repo, hooks)
     koepfe = {"": (repo, kopf), **subs}
     checkouts = {rel: checkout for rel, (checkout, _) in koepfe.items()}
-    eingestellt = dict(einstellung(konfig).zweige if zweige is None else zweige)
+    e = einstellung(konfig)
+    eingestellt = dict(e.zweige if zweige is None else zweige)
     fremd = sorted(set(eingestellt) - set(checkouts))
     if fremd:
         raise MessbaumFehler(f"zweige:kein_repo:{', '.join(rel or '.' for rel in fremd)}")
+    umfang = {"", *repos_der_wurzeln(checkouts, (
+        konfig.spaces[s].wurzel for s in (e.spaces if spaces is None else spaces) if s in konfig.spaces))}
     # sonst nur Hauptzweige, deren Zeiger auf einen vorhandenen Stand fuehrt
     bezug = {rel: f"origin/{name}" for rel, name in eingestellt.items()} | {
         rel: z for rel, c in checkouts.items()
-        if rel not in eingestellt and (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
+        if rel in umfang and rel not in eingestellt and (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
     auftraege = {f"{rel}:{eingestellt[rel]}" if rel in eingestellt else rel:
                  (checkouts[rel], _hol_argumente(z.removeprefix("origin/"), eingestellt=rel in eingestellt))
                  for rel, z in bezug.items()}
-    geholt = _alle_holen(auftraege, wurzel.with_name(f"{wurzel.name}.geholt.json"), hooks, jetzt, laufzeit)
+    geholt = _alle_holen(auftraege, wurzel.with_name(f"{wurzel.name}.geholt.json"), hooks, jetzt, laufzeit,
+                         uhr)
     ziele: dict[str, tuple[Path, str]] = {}
     quelle: dict[str, str] = {}
     for rel, (checkout, head) in koepfe.items():

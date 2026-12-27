@@ -67,8 +67,14 @@ def laufen(befehl: Sequence[str], *, eingabe: bytes | None = None, timeout: floa
 
 
 def run_mit_baumende(befehl: Sequence[str], *, timeout: float, env: Mapping[str, str] | None = None,
-                     **_: Any) -> subprocess.CompletedProcess[bytes]:
-    """`laufen` in der Aufrufform von `subprocess.run`, als Vorgabe fuer `laufzeit`-Parameter. stdin ist immer leer
-    und die Ausgabe immer aufgefangen; `stdin` und `capture_output` des Aufrufers aendern daran nichts."""
-    e = laufen(befehl, timeout=timeout, env=env)
-    return subprocess.CompletedProcess(list(befehl), e.code, e.aus, e.err)
+                     cwd: str | Path | None = None, input: str | bytes | None = None, text: bool = False,
+                     encoding: str = "utf-8", errors: str = "strict", **_: Any) -> subprocess.CompletedProcess[Any]:
+    """`laufen` in der Aufrufform von `subprocess.run`, als Vorgabe fuer `laufzeit`-Parameter. Ohne `input` ist stdin
+    leer, die Ausgabe wird immer aufgefangen; `stdin` und `capture_output` des Aufrufers aendern daran nichts. Mit `text`
+    kommt sie als Text mit `\\n` als Umbruch."""
+    eingabe = input.encode(encoding, errors) if isinstance(input, str) else input
+    e = laufen(befehl, eingabe=eingabe, timeout=timeout, cwd=Path(cwd) if cwd is not None else None, env=env)
+    if not text:
+        return subprocess.CompletedProcess(list(befehl), e.code, e.aus, e.err)
+    aus, err = (x.decode(encoding, errors).replace("\r\n", "\n") for x in (e.aus, e.err))
+    return subprocess.CompletedProcess(list(befehl), e.code, aus, err)

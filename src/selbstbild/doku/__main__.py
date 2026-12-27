@@ -419,7 +419,7 @@ def _graph_messen(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int
         if not frei:
             print("Sperre: ein anderer Lauf hält tick.lock – nicht gemessen", file=sys.stderr)
             return 2
-        hb = hauptbaum.bereitstellen(konfig, jetzt=_jetzt(w), zweige=dict(e.zweige))
+        hb = hauptbaum.bereitstellen(konfig, jetzt=_jetzt(w), zweige=dict(e.zweige), spaces=e.spaces)
         start = time.perf_counter()
         bau = karte.neu_bauen(konfig, e, hb)
         dauer = time.perf_counter() - start

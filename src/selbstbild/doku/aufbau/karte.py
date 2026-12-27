@@ -32,7 +32,7 @@ from ..schluessel import schwaerzen
 from ..schreibvorgang import GRAPH_JSON, SUBMODUL
 from ..stand import lokaler_ordner, stand_laden, vollgraph_laden
 from .einstellung import AufbauEinstellung
-from .hauptbaum import Hauptbaum
+from .hauptbaum import Hauptbaum, repo_der_wurzel, repos_der_wurzeln
 
 __all__ = ["Bau", "karte", "neu_bauen", "speicher_spitze_mb"]
 
@@ -65,18 +65,12 @@ class Bau:
 
 def _repo_von(hb: Hauptbaum, space: str) -> str:
     """Innerstes Repo (repo-relativ, "" = aussen), in dem die Wurzel des Space liegt."""
-    wurzel = hb.konfig.spaces[space].wurzel
-    return max((r for r in hb.commits if r and f"{wurzel}/".startswith(f"{r}/")), key=len, default="")
+    return repo_der_wurzel(hb.commits, hb.konfig.spaces[space].wurzel)
 
 
 def _repos_von(hb: Hauptbaum, spaces: list[str]) -> list[str]:
     """Repos, deren Dateien in die Karte dieser Spaces eingehen: je Space das Repo seiner Wurzel und alle darunter."""
-    repos = {_repo_von(hb, n) for n in spaces}
-    for n in spaces:
-        wurzel = hb.konfig.spaces[n].wurzel
-        praefix = "" if wurzel in ("", ".") else f"{wurzel}/"
-        repos |= {r for r in hb.commits if r and r.startswith(praefix)}
-    return sorted(repos)
+    return sorted(repos_der_wurzeln(hb.commits, [hb.konfig.spaces[n].wurzel for n in spaces]))
 
 
 def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:

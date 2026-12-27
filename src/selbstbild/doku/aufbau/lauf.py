@@ -48,6 +48,7 @@ from typing import Any
 from .. import judge, messbaum, umschreiben
 from ..graph import Graph
 from ..konfig import Konfig
+from ..prozesse import run_mit_baumende
 from ..pruefliste import pruefliste_ergaenzen
 from ..schreibvorgang import kopf_pruefen
 from ..stand import _atomar, lokaler_ordner, repo_schluessel, stand_laden
@@ -668,8 +669,12 @@ def _offen_im_stand(konfig: Konfig, e: AufbauEinstellung) -> int:
 
 def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = subprocess.run, budget: Any = None,
             uhr: Callable[[], float] = time.monotonic, melden: Melden | None = None) -> AufbauErgebnis:
-    """Ein Aufbau-Schritt (siehe Moduldoku); wirft nie. `laufzeit` fuehrt nur den Modellbefehl aus, `budget` None laedt
-    den Budget-Waechter wie `judge.abo_aufruf`, `uhr` misst die Zeitgrenze."""
+    """Ein Aufbau-Schritt (siehe Moduldoku); wirft nie. `laufzeit` fuehrt nur den Modellbefehl aus; die Vorgabe
+    wird durch `run_mit_baumende` ersetzt, denn unter Windows wartet `subprocess.run` nach seiner Zeitgrenze unbegrenzt auf
+    Enkel, die die Ausgabe offen halten. `budget` None laedt den Budget-Waechter wie `judge.abo_aufruf`, `uhr` misst die
+    Zeitgrenze."""
+    if laufzeit is subprocess.run:
+        laufzeit = run_mit_baumende
     melden = _leise(melden)
     lauf: _Schritt | None = None
     try:
@@ -687,7 +692,7 @@ def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = s
         if hindernis is not None:  # was nicht gespeichert werden kann, wird auch nicht gekauft
             return AufbauErgebnis(0, 0, 0, _offen_im_stand(konfig, e), hindernis, None)
         try:
-            hb = hauptbaum.bereitstellen(konfig, jetzt=jetzt)
+            hb = hauptbaum.bereitstellen(konfig, jetzt=jetzt, spaces=e.spaces)
         except (messbaum.MessbaumFehler, OSError) as fehler:
             grund = fehler.grund if isinstance(fehler, messbaum.MessbaumFehler) else type(fehler).__name__
             melden(f"Aufbau: Hauptbaum nicht bereit ({karte._grund(fehler)})")
