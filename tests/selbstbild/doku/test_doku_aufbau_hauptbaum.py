@@ -3,7 +3,12 @@ die Gegenstelle ist ein zweites lokales Repo, der lokale Ordner liegt unter tmp_
 from __future__ import annotations
 
 import dataclasses
+import socket
 import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +20,7 @@ from doku_vm import VORLAGE
 
 from selbstbild.doku import konfig as konfig_modul
 from selbstbild.doku import messbaum
+from selbstbild.doku.aufbau import hauptbaum
 from selbstbild.doku.aufbau.hauptbaum import abweichung, bereitstellen, geaenderte, hauptzweig
 from selbstbild.doku.konfig import Konfig
 
@@ -150,6 +156,50 @@ def test_holen_scheitert_nimmt_letzten_bekannten_stand(repos, laufzeit):
     hb = bereitstellen(repos.konfig, jetzt=JETZT, laufzeit=laufzeit)
     assert hb.geholt is False and hb.commits["sub"] == repos.sha_origin_main
     assert hb.quelle["sub"] == "hauptzweig"
+
+
+@contextmanager
+def _stumme_gegenstelle(hoechstens_s: float) -> Iterator[tuple[int, threading.Event]]:
+    """Lokaler Port, der eine Verbindung annimmt und schweigt; spaetestens nach `hoechstens_s` legt er auf (damit ein
+    haengendes Holen den Test scheitern laesst statt ihn anzuhalten). Liefert Port und "es kam eine Verbindung"."""
+    verbunden, ende = threading.Event(), threading.Event()
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(hoechstens_s)
+
+        def bedienen() -> None:
+            try:
+                verbindung, _ = server.accept()
+            except OSError:
+                return
+            with verbindung:
+                verbunden.set()
+                ende.wait(hoechstens_s)
+
+        faden = threading.Thread(target=bedienen, daemon=True)
+        faden.start()
+        try:
+            yield server.getsockname()[1], verbunden
+        finally:
+            ende.set()
+            server.close()
+            faden.join(5)
+
+
+def test_stumme_gegenstelle_haelt_den_lauf_nicht_auf(repos, monkeypatch):
+    """Das Holen laeuft in einem Kindprozess von git (`git-remote-http`), der die Ausgabe-Pipes erbt: die Zeitgrenze
+    gilt nur, wenn der ganze Prozessbaum endet."""
+    grenze = 3
+    monkeypatch.setattr(hauptbaum, "HOLEN_TIMEOUT_S", grenze)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with _stumme_gegenstelle(40) as (port, verbunden):
+        _git(repos.sub, "remote", "set-url", "origin", f"http://127.0.0.1:{port}/sub.git")
+        start = time.monotonic()
+        hb = bereitstellen(repos.konfig, jetzt=JETZT)
+        dauer = time.monotonic() - start
+        assert verbunden.is_set()
+    assert dauer < 5 * grenze
+    assert hb.geholt is False and hb.quelle["sub"] == "hauptzweig" and hb.commits["sub"] == repos.sha_origin_main
 
 
 def test_holen_hoechstens_alle_30_minuten(repos):

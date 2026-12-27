@@ -29,6 +29,7 @@ from typing import Any
 from ..konfig import Konfig
 from ..messbaum import (OHNE_LFS, MessbaumFehler, _git, _git_text, _initialisiert, _umgebung, _wurzel_pruefen,
                         baum_an, hooks_bereitstellen, submodule_finden)
+from ..prozesse import run_mit_baumende
 from ..stand import _atomar, lokaler_ordner, repo_schluessel
 
 __all__ = ["Hauptbaum", "abweichung", "bereitstellen", "geaenderte", "hauptzweig"]
@@ -112,9 +113,11 @@ def _alle_holen(checkouts: Mapping[str, Path], zweige: Mapping[str, str], stempe
 
 # ---------- Baum ----------
 
-def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = subprocess.run) -> Hauptbaum:
+def bereitstellen(konfig: Konfig, *, jetzt: datetime,
+                  laufzeit: Callable[..., Any] = run_mit_baumende) -> Hauptbaum:
     """Hauptbaum auf den Hauptzweig jedes Checkouts bringen (ohne `origin/HEAD`: dessen `HEAD`). Scheitert das Holen,
-    gilt der letzte bekannte Stand. `laufzeit` fuehrt nur das Holen aus. Wirft `MessbaumFehler`."""
+    gilt der letzte bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die Vorgabe
+    beendet bei Zeitueberschreitung den ganzen Prozessbaum. Wirft `MessbaumFehler`."""
     repo = Path(konfig.repo)
     wurzel = _wurzel(konfig)
     _wurzel_pruefen(wurzel, repo)
