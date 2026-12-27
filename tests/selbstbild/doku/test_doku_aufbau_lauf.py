@@ -6,7 +6,7 @@ import dataclasses
 import hashlib
 import json
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +23,7 @@ from selbstbild.doku import konfig as konfig_modul
 from selbstbild.doku import stand as st
 from selbstbild.doku import tick as tk
 from selbstbild.doku import umschreiben
-from selbstbild.doku.aufbau import hauptbaum, lauf, seiten, speicher
+from selbstbild.doku.aufbau import hauptbaum, lauf, seiten, speicher, stoerungen
 from selbstbild.doku.aufbau.lauf import AufbauErgebnis, schritt
 from selbstbild.doku.konfig import Konfig
 
@@ -43,20 +43,29 @@ class Modell:
         self.prompts: list[str] = []
         self.antwort: str | None = None  # None: gueltige Antwort je nach Prompt
         self.code = 0
+        self.regel: Callable[[str], str | Exception | None] = lambda _prompt: None  # Antwort oder Fehler je Prompt
 
     def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         assert "-p" in argv and argv[argv.index("--model") + 1] == "haiku"
         self.prompts.append(kw["input"])
+        besonders = self.regel(kw["input"])
+        if isinstance(besonders, Exception):
+            raise besonders
         inhalt = {"kurz": "Tut etwas."}
         if "<<<STUFE" in kw["input"]:
             inhalt = {"kurz": "Teil des Systems.", "text": "Dieser Teil leistet etwas."}
-        text = self.antwort if self.antwort is not None else json.dumps(inhalt)
+        text = besonders or (self.antwort if self.antwort is not None else json.dumps(inhalt))
         return subprocess.CompletedProcess(argv, self.code, stdout=json.dumps({"result": text}), stderr="")
 
     @property
     def dateien(self) -> list[str]:
         """Beschriebene Dateien (Pfad-Block der Datei-Prompts), in der Reihenfolge der Aufrufe."""
         return [p.split("<<<PFAD\n", 1)[1].split("\n", 1)[0] for p in self.prompts if "<<<PFAD" in p]
+
+    @property
+    def stufen(self) -> list[str]:
+        """Angefragte Stufen (`Bereich kern im Space a`, `Space a`, `System`), in der Reihenfolge der Aufrufe."""
+        return [p.split("<<<STUFE\n", 1)[1].split("\n", 1)[0] for p in self.prompts if "<<<STUFE" in p]
 
 
 class Budget:
@@ -422,15 +431,116 @@ def test_geaenderte_datei_kommt_auch_spaeter_vor_dem_erstlauf(welt):
     assert welt.modell.dateien[3:] == ["sub/kern/klient.py", "sub/rand/x.py", "sub/kern/aaa.py"]
 
 
-def test_stoerung_des_werkzeugs_ist_kein_fehlversuch(welt):
+def _immer_fenster(welt: Welt) -> None:
+    welt.aufbau(von="00:00", bis="23:59")
+
+
+def _stoert(*teile: str) -> Callable[[str], Exception | None]:
+    """Regel fuer das Modell: Zeitueberschreitung bei jedem Prompt mit einem der Teile."""
+    return lambda prompt: subprocess.TimeoutExpired("claude", 1) if any(t in prompt for t in teile) else None
+
+
+def test_ausfall_des_werkzeugs_verdoppelt_die_pause(welt):
+    """Kein Fehlversuch, genau ein Aufruf je Versuch, dazwischen 10, 20, 40, 60, 60 Minuten Pause."""
+    _immer_fenster(welt)
+    _commit(welt.gegenstelle, "rand/y.py", "def y():\n    return 4\n")
     welt.modell.code = 1
-    for n in (1, 2, 3):
-        erg = welt.schritt()
-        assert (erg.beschrieben, erg.offen, erg.abbruch) == (0, 3, "aufruf:exit:1")
-        assert len(welt.modell.prompts) == n  # genau ein Versuch je Schritt
+    zeit = ABEND
+    for n, pause in enumerate((10, 20, 40, 60, 60), start=1):
+        erg = welt.schritt(zeit)
+        assert (erg.beschrieben, erg.offen, erg.abbruch, len(welt.modell.prompts)) == (0, 4, "aufruf:exit:1", n)
+        zeit += timedelta(minutes=pause)
+        erg = welt.schritt(zeit - timedelta(minutes=1))
+        assert (erg.offen, erg.abbruch, len(welt.modell.prompts)) == (4, "pause", n)
     assert {(e.zustand, e.fehlversuche) for e in welt.stand().values()} == {("offen", 0)}
     welt.modell.code = 0
-    assert welt.schritt().beschrieben == 3
+    assert welt.schritt(zeit).beschrieben > 0
+
+
+def test_erfolg_beendet_die_pause(welt):
+    _immer_fenster(welt)
+    welt.modell.code = 1
+    for minuten in (0, 10):
+        assert welt.schritt(ABEND + timedelta(minutes=minuten)).abbruch == "aufruf:exit:1"
+    welt.modell.code = 0
+    assert welt.schritt(ABEND + timedelta(minutes=30)).beschrieben == 3
+    _commit(welt.gegenstelle, "rand/x.py", "def x():\n    return 3\n")
+    welt.modell.code = 1
+    spaeter = ABEND + timedelta(minutes=70)
+    assert welt.schritt(spaeter).abbruch == "aufruf:exit:1"
+    welt.modell.code = 0
+    assert welt.schritt(spaeter + timedelta(minutes=9)).abbruch == "pause"
+    assert welt.schritt(spaeter + timedelta(minutes=10)).beschrieben == 1  # wieder zehn Minuten, nicht vierzig
+
+
+def test_eine_gestoerte_datei_haelt_die_anderen_nicht_auf(welt):
+    _immer_fenster(welt)
+    dienst = "sub/kern/dienst.py"
+    welt.modell.regel = _stoert(f"<<<PFAD\n{dienst}\n")
+    erg = welt.schritt(ABEND)
+    assert (erg.beschrieben, erg.abbruch) == (0, "aufruf:timeout") and welt.modell.dateien == [dienst]
+    erg = welt.schritt(ABEND + timedelta(minutes=10))  # die gesunden zuerst, auch die fertige Stufe
+    assert (erg.beschrieben, erg.stufen, erg.abbruch) == (2, 1, "aufruf:timeout")
+    assert welt.modell.dateien == [dienst, "sub/kern/klient.py", "sub/rand/x.py", dienst]
+    assert welt.modell.stufen == ["Bereich rand im Space a"]
+    erg = welt.schritt(ABEND + timedelta(minutes=20))  # uebersprungen: haelt auch die Stufen nicht mehr auf
+    assert (erg.stufen, erg.offen, erg.abbruch) == (3, 1, None)
+    assert any(dienst in z and "24" in z for z in welt.meldungen)
+    anzahl = len(welt.modell.prompts)
+    erg = welt.schritt(ABEND + timedelta(hours=24, minutes=9))
+    assert (erg.offen, erg.abbruch, len(welt.modell.prompts)) == (1, None, anzahl)
+    assert welt.stand()[dienst].fehlversuche == 0
+    erg = welt.schritt(ABEND + timedelta(hours=24, minutes=10))  # ein neuer Versuch, dann wieder 24 Stunden Ruhe
+    assert (erg.abbruch, welt.modell.dateien.count(dienst)) == ("aufruf:timeout", 3)
+    assert welt.schritt(ABEND + timedelta(hours=48)).abbruch is None and welt.modell.dateien.count(dienst) == 3
+    welt.modell.regel = lambda _prompt: None
+    erg = welt.schritt(ABEND + timedelta(hours=48, minutes=10))
+    assert (erg.beschrieben, erg.offen, erg.abbruch) == (1, 0, None)
+
+
+def test_gestoerte_geaenderte_datei_steht_hinter_dem_erstlauf(welt):
+    _immer_fenster(welt)
+    welt.schritt(ABEND)
+    _commit(welt.gegenstelle, "kern/dienst.py", DIENST + "\n\nA = 1\n")
+    _commit(welt.gegenstelle, "rand/neu.py", "def neu():\n    return 3\n")
+    welt.modell.regel = _stoert("<<<PFAD\nsub/kern/dienst.py\n")
+    for minuten in (40, 50):
+        assert welt.schritt(ABEND + timedelta(minutes=minuten)).abbruch == "aufruf:timeout"
+    assert welt.modell.dateien[3:] == ["sub/kern/dienst.py", "sub/rand/neu.py", "sub/kern/dienst.py"]
+    _commit(welt.gegenstelle, "kern/dienst.py", DIENST + "\n\nA = 2\n")  # neuer Fingerabdruck: sofort wieder dran
+    welt.modell.regel = lambda _prompt: None
+    assert welt.schritt(ABEND + timedelta(minutes=90)).beschrieben == 1
+
+
+def test_gescheiterter_commit_kauft_ungueltige_antworten_nicht_staendig_neu(welt, monkeypatch):
+    _immer_fenster(welt)
+    welt.modell.antwort = "kein json"
+
+    def wirft(*_: Any, **__: Any) -> Any:
+        raise umschreiben.GitFehler("Commit gescheitert")
+
+    with monkeypatch.context() as m:
+        m.setattr(umschreiben, "committen", wirft)
+        for minuten, anzahl, abbruch in ((0, 3, "commit"), (5, 3, "pause"), (10, 6, "commit"), (20, 6, "pause"),
+                                         (29, 6, "pause"), (30, 9, "commit"), (69, 9, "pause")):
+            erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+            assert (erg.abbruch, len(welt.modell.prompts)) == (abbruch, anzahl), minuten
+    welt.modell.antwort = None
+    erg = welt.schritt(ABEND + timedelta(minutes=69, seconds=1))
+    assert erg.abbruch == "pause" and erg.commit is not None  # der Commit klappt wieder und beendet die Pause
+    assert welt.schritt(ABEND + timedelta(minutes=69, seconds=2)).beschrieben == 3
+
+
+@pytest.mark.parametrize("inhalt", [
+    b"", b"{", b"[]", b"\xff\xfe", b'{"dinge": 5, "pause": "x"}',
+    b'{"dinge": {"sub/kern/dienst.py": {"anzahl": "viele"}, "b": 3}, "pause": {"folge": -1, "seit": "gestern"}}',
+])
+def test_kaputte_stoerungsdatei_ist_wie_eine_leere(welt, inhalt):
+    pfad = stoerungen.stoerungen_pfad(welt.konfig)
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    pfad.write_bytes(inhalt)
+    erg = welt.schritt()
+    assert (erg.beschrieben, erg.stufen, erg.abbruch) == (3, 4, None)
 
 
 def test_stoerung_mitten_im_lauf_behaelt_das_fertige(welt):
@@ -454,10 +564,84 @@ def test_stoerung_bei_einer_stufe_ist_kein_fehlversuch(welt):
         welt.modell.code = int("<<<STUFE" in kw["input"])
         return echt(argv, **kw)
 
-    for n in (1, 2, 3):
-        erg = schritt(welt.konfig, jetzt=ABEND + timedelta(minutes=n), laufzeit=stufen_gestoert, budget=welt.budget)
+    for n, minuten in enumerate((0, 10, 30), start=1):
+        erg = schritt(welt.konfig, jetzt=ABEND + timedelta(minutes=minuten), laufzeit=stufen_gestoert,
+                      budget=welt.budget)
         assert (erg.stufen, erg.abbruch, len(welt.modell.prompts)) == (0, "aufruf:exit:1", 3 + n)
     assert all(e.fehlversuche == 0 for e in welt.stand("_stufen").values())
+    assert welt.modell.stufen == ["Bereich kern im Space a", "Bereich rand im Space a", "Bereich kern im Space a"]
+
+
+# ---------- Stufen warten und behalten ihren Text ----------
+
+def _seite(welt: Welt, rel: str) -> str:
+    return next(n.text for n in seiten.laden(welt.konfig)[0] if n.rel == rel)
+
+
+def test_stufe_wartet_auf_ihre_letzte_datei(welt):
+    """Erstlauf ueber mehrere Schritte: jede Stufe wird genau einmal geschrieben."""
+    _commit(welt.gegenstelle, "kern/zz.py", "def zz():\n    return 4\n")
+    welt.aufbau(je_lauf_fenster=2)
+    assert welt.schritt(ABEND).beschrieben == 2  # dienst und klient
+    erg = welt.schritt(TAG + timedelta(days=1))  # Fenster zu: Aufrufe fuer Stufen waeren erlaubt
+    assert (erg.stufen, erg.abbruch) == (0, None) and welt.modell.stufen == []
+    assert "Beschreibung folgt." in _seite(welt, "Aufbau/a/kern.md")
+    welt.aufbau(je_lauf_fenster=20)
+    erg = welt.schritt(ABEND + timedelta(days=1))
+    assert (erg.beschrieben, erg.stufen, erg.offen) == (2, 4, 0)
+    assert welt.modell.stufen == ["Bereich kern im Space a", "Bereich rand im Space a", "Space a", "System"]
+
+
+def test_wartende_stufe_erlaubt_den_fruehen_ausstieg(welt, leser):
+    welt.aufbau(je_lauf_fenster=2)
+    welt.schritt(ABEND)
+    for minuten in (0, 5, 10):
+        assert welt.schritt(TAG + timedelta(days=1, minutes=minuten)).offen == 1
+    assert len(leser) == 2
+
+
+def test_geaenderte_datei_schreibt_ihre_stufe_im_selben_schritt(welt):
+    welt.schritt(ABEND)
+    welt.modell.regel = lambda p: '{"kurz": "Neu."}' if "<<<PFAD" in p else None
+    _commit(welt.gegenstelle, "kern/dienst.py", DIENST + "\n\nA = 1\n")
+    erg = welt.schritt(TAG + timedelta(days=1))
+    assert (erg.beschrieben, erg.stufen) == (1, 1) and welt.modell.stufen[4:] == ["Bereich kern im Space a"]
+    # liegt daneben noch eine neue Datei, wartet die Stufe auf das Fenster und behaelt bis dahin ihren Text
+    _commit(welt.gegenstelle, "kern/dienst.py", DIENST + "\n\nA = 2\n")
+    _commit(welt.gegenstelle, "kern/zz.py", "def zz():\n    return 4\n")
+    welt.modell.regel = lambda p: '{"kurz": "Noch neuer."}' if "<<<PFAD" in p else None
+    erg = welt.schritt(TAG + timedelta(days=1, minutes=40))
+    assert (erg.beschrieben, erg.stufen, erg.offen) == (1, 0, 1)
+    assert "Dieser Teil leistet etwas." in _seite(welt, "Aufbau/a/kern.md")
+    erg = welt.schritt(ABEND + timedelta(days=1))
+    assert (erg.beschrieben, erg.stufen) == (1, 1) and welt.modell.stufen[5:] == ["Bereich kern im Space a"]
+
+
+def test_gescheiterte_stufe_behaelt_ihren_letzten_absatz(welt):
+    welt.schritt()
+
+    def rand_kaputt(kurz: str) -> Callable[[str], str | None]:
+        return lambda p: json.dumps({"kurz": kurz}) if "<<<PFAD" in p else "kein json" if "Bereich rand" in p else None
+
+    welt.modell.regel = rand_kaputt("Neu.")
+    _commit(welt.gegenstelle, "rand/x.py", "def x():\n    return 3\n")
+    for versuch in (1, 2, 3):
+        welt.schritt()
+        assert welt.stand("_stufen")["bereich:a/rand"].fehlversuche == versuch
+        assert "<<<TEXT_BISHER\nDieser Teil leistet etwas." in welt.modell.prompts[-1]
+        assert "Dieser Teil leistet etwas." in _seite(welt, "Aufbau/a/rand.md")
+    e = welt.stand("_stufen")["bereich:a/rand"]
+    assert (e.zustand, e.kurz) == ("zurueckgestellt", "Teil des Systems.")
+    welt.modell.regel = rand_kaputt("Noch neuer.")
+    _commit(welt.gegenstelle, "rand/x.py", "def x():\n    return 4\n")
+    welt.schritt()
+    e = welt.stand("_stufen")["bereich:a/rand"]
+    assert (e.zustand, e.fehlversuche) == ("offen", 1)
+    assert "Dieser Teil leistet etwas." in _seite(welt, "Aufbau/a/rand.md")
+    welt.modell.regel = lambda p: '{"kurz": "K.", "text": "Neuer Absatz."}' if "Bereich rand" in p else None
+    welt.schritt()
+    assert welt.stand("_stufen")["bereich:a/rand"].zustand == "fertig"
+    assert "Neuer Absatz." in _seite(welt, "Aufbau/a/rand.md")
 
 
 def test_zeitgrenze_beendet_die_aufrufe(welt):

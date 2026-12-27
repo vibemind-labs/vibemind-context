@@ -12,7 +12,11 @@ Wann ein Modellaufruf erlaubt ist:
 Antworten aus dem Speicher kosten nichts; fuer sie gilt nur die Zeitgrenze.
 
 Nur eine unbrauchbare Antwort (`ungueltig:…`, `unsauber:…`) ist ein Fehlversuch der Datei oder Stufe. Jede andere
-Stoerung (claude fehlt, Exit-Code, Zeitueberschreitung …) beendet die Aufrufe dieses Schritts, ohne etwas zu zaehlen.
+Stoerung (claude fehlt, Exit-Code, Zeitueberschreitung …) beendet die Aufrufe dieses Schritts, ohne etwas zu zaehlen;
+danach bremst `stoerungen` (Pause fuer alle, Ruhe fuer die gestoerte Datei oder Stufe).
+
+Eine Stufe wartet, bis darunter nichts mehr offen oder faellig ist, damit sie nicht in jedem Schritt des Erstlaufs neu
+geschrieben wird; so lange behaelt sie ihren Text. Was ruht, haelt sie nicht auf.
 
 Lokal liegt `aufbau-stand-<repo>.json`: Commits, Einstellungen und Stand-Dateien des letzten Schritts und ob Arbeit
 uebrig war. Passt alles, endet der naechste Schritt, ohne eine Datei des Space zu lesen.
@@ -21,8 +25,8 @@ Zwischen Schreiben und Commit liegt lokal `aufbau-schreibt-<repo>.json` (Pfad ->
 Schritt die Marke vor, ist der vorige dazwischen abgestuerzt: was genau so daliegt, setzt er auf den committeten Inhalt.
 
 `AufbauErgebnis.abbruch` nennt den ersten Grund: `kein_space`, `kopf`, `stand_fremd`, `hauptbaum:<grund>`, `budget`,
-`budget:<grund>`, `aufruf:<grund>`, `zeit`, `commit` oder `fehler:<Typ>`. Nach `budget…`, `aufruf…` und `zeit` wird
-gespeichert und committet, was fertig ist.
+`budget:<grund>`, `aufruf:<grund>`, `pause`, `zeit`, `commit` oder `fehler:<Typ>`. Nach `budget…`, `aufruf…`, `pause`
+und `zeit` wird gespeichert und committet, was fertig ist.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ from .einheiten import Einheit, bereich_von, einheiten
 from .einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
 from .hauptbaum import Hauptbaum
 from .speicher import Eintrag
+from .stoerungen import Stoerungen
 
 __all__ = ["AufbauErgebnis", "schritt", "seiten_hinweis", "status"]
 
@@ -62,6 +67,7 @@ MAX_LISTE = 40  # so viele Zeilen je Aufrufliste im Prompt
 MAX_GRUND = 160
 FEHLVERSUCH = ("ungueltig:", "unsauber:")  # nur diese Gruende liegen an der Datei oder Stufe selbst
 STUFEN = "_stufen"  # Kennung der Stand-Datei der Stufen
+LETZTER_TEXT = "stufe-letzter-text"  # Art im Antwort-Speicher, dazu die Kennung der Stufe
 _COMMIT_IM_HINWEIS = re.compile(r" [0-9a-f]{7}(?=(?:, unvollständig)?$)")
 
 Melden = Callable[[str], None]
@@ -324,7 +330,11 @@ class _Schritt:
         self.fenster = im_fenster(e, jetzt)
         self.hoechstens = e.je_lauf_fenster if self.fenster else e.je_lauf
         self.aufrufe = 0
-        self.gesperrt = False  # kein Aufruf mehr in diesem Schritt (Budget oder Werkzeug)
+        self.gesperrt = False  # kein Aufruf mehr in diesem Schritt (Budget, Werkzeug oder Pause)
+        self.stoerungen = Stoerungen(konfig, jetzt=jetzt, melden=melden)
+        self.uebergangen: set[str] = set()  # Dateien und Stufen, die nach Stoerungen ruhen
+        self.gescheiterte_stufen: set[str] = set()  # in diesem Schritt: kein zweiter Versuch
+        self._texte: dict[str, dict[str, str]] = {}  # gefundene Stufentexte je Speicher-Schluessel
         self.beschrieben = self.aus_speicher = self.n_stufen = 0
         self.abbruch: str | None = None
         self.commit: str | None = None
@@ -361,7 +371,19 @@ class _Schritt:
             self.abbrechen(self.tageszahlen)
             return False
         grenze, heute = self.tageszahlen
-        return not erstlauf or grenze - (heute + self.aufrufe) > self.e.reserve
+        if erstlauf and grenze - (heute + self.aufrufe) <= self.e.reserve:
+            return False
+        if self.stoerungen.pausiert:
+            self.gesperrt = True
+            self.abbrechen("pause")
+            return False
+        return True
+
+    def ruht(self, name: str, fingerabdruck: str | None) -> bool:
+        if not self.stoerungen.ruht(name, fingerabdruck):
+            return False
+        self.uebergangen.add(name)
+        return True
 
     def zeit_vorbei(self) -> bool:
         if self.zeit_um():
@@ -374,12 +396,17 @@ class _Schritt:
         self.aufrufe += 1
         return self._laufzeit(*args, **kwargs)
 
-    def angenommen(self, grund: str) -> bool:
+    def angenommen(self, name: str, fingerabdruck: str | None, grund: str, aus_speicher: bool) -> bool:
         """False, wenn die Anfrage am Budget oder am Werkzeug gescheitert ist: Abbruch, aber kein Fehlversuch."""
         if grund == "ok" or grund.startswith(FEHLVERSUCH):
+            self.stoerungen.geantwortet(name, aufruf_gelungen=grund == "ok" and not aus_speicher)
             return True
         self.gesperrt = True
-        self.abbrechen("budget" if grund.startswith("budget:") else f"aufruf:{grund}")
+        if grund.startswith("budget:"):
+            self.abbrechen("budget")
+        else:
+            self.abbrechen(f"aufruf:{grund}")
+            self.stoerungen.merken(name, fingerabdruck)
         return False
 
     # ----- Einlesen -----
@@ -410,15 +437,18 @@ class _Schritt:
 
     # ----- Dateien -----
 
-    def beschreiben(self, aufrufe: _Aufrufe) -> None:
+    def beschreiben(self, aufrufe: _Aufrufe, *, gestoerte: bool) -> None:
+        """Offene Dateien beschreiben: entweder die gesunden oder die mit einer Stoerung im letzten Versuch."""
         bekannt = set(speicher.antwort_schluessel(self.konfig))
         stand_von = {rel: stand for stand in self.dateien.values() for rel in stand}
         # ein offener Eintrag ohne heutige Datei (Entfernen-Sperre) wird uebergangen
-        offen = [rel for rel in self.offene() if rel in self.einheit]
+        offen = [rel for rel in self.offene() if rel in self.einheit
+                 and self.stoerungen.gestoert(rel, self.einheit[rel].fingerabdruck) == gestoerte]
         for rel in baum.ordnen(offen, self.geaendert, aufrufe.eingehend):
             einheit = self.einheit[rel]
             merkmal = speicher.schluessel("datei", einheit.fingerabdruck or "")
-            if merkmal not in bekannt and not self.darf_rufen(erstlauf=rel not in self.geaendert):
+            if merkmal not in bekannt and (self.ruht(rel, einheit.fingerabdruck)
+                                           or not self.darf_rufen(erstlauf=rel not in self.geaendert)):
                 continue
             if self.zeit_vorbei():
                 return
@@ -433,7 +463,7 @@ class _Schritt:
                 einheit, inhalt, self.konfig, self.e, ruft=aufrufe.ruft(rel), wird_gerufen=aufrufe.wird_gerufen(rel),
                 symbol_zeilen=aufrufe.symbol_zeilen.get(rel, ()), kurz_alt=alt.kurz, laufzeit=self.laufzeit,
                 budget=self.budget, jetzt=self.jetzt)
-            if not self.angenommen(grund):
+            if not self.angenommen(rel, einheit.fingerabdruck, grund, aus_speicher):
                 continue
             if kurz is None:
                 stand_von[rel][rel] = _gescheitert(alt, einheit.fingerabdruck, grund)
@@ -451,8 +481,16 @@ class _Schritt:
 
     def _stufentext(self, fingerabdruck: str | None) -> dict[str, str] | None:
         """`{"kurz", "text"}` einer Stufe aus dem Antwort-Speicher."""
-        roh = speicher.antwort_holen(self.konfig, speicher.schluessel("stufe", fingerabdruck or ""))
-        return beschreiber.antwort_lesen(roh, {"kurz", "text"})[0] if roh is not None else None
+        return self._text_holen(speicher.schluessel("stufe", fingerabdruck or ""))
+
+    def _text_holen(self, merkmal: str) -> dict[str, str] | None:
+        if merkmal not in self._texte:
+            roh = speicher.antwort_holen(self.konfig, merkmal)
+            text = beschreiber.antwort_lesen(roh, {"kurz", "text"})[0] if roh is not None else None
+            if text is None:
+                return None
+            self._texte[merkmal] = text
+        return self._texte[merkmal]
 
     def faellig(self, stufe: baum.Stufe) -> bool:
         x = self.stufen_stand.get(stufe.kennung)
@@ -461,36 +499,73 @@ class _Schritt:
         return x.zustand != "zurueckgestellt" and (
             x.zustand != "fertig" or self._stufentext(stufe.fingerabdruck) is None)
 
-    def stufen_schreiben(self, aufrufe: _Aufrufe) -> None:
+    def faellige(self) -> list[baum.Stufe]:
+        """Faellige Stufen, unter denen nichts mehr offen oder faellig ist. Zurueckgestelltes, Ausgenommenes, Ruhendes
+        und Eintraege ohne heutige Datei halten nichts auf."""
+        wartend: set[str] = set()
+        for space, stand in self.dateien.items():
+            for rel, x in stand.items():
+                if x.zustand == "offen" and rel in self.einheit and not self.stoerungen.ruht(rel, x.fingerabdruck):
+                    wartend |= {f"bereich:{space}/{self.bereich[rel]}", f"space:{space}", "system"}
+        faellig = [s for s in self.stufen() if self.faellig(s)]
+        for s in faellig:
+            if s.art == "system" or self.stoerungen.ruht(s.kennung, s.fingerabdruck):
+                continue
+            wartend.add("system")
+            if s.art == "bereich":  # ein Bereich ist genau ein Ordnername, der Space darf `/` enthalten
+                wartend.add(f"space:{s.kennung.removeprefix('bereich:').rpartition('/')[0]}")
+        return [s for s in faellig if s.kennung not in wartend]
+
+    def stufen_schreiben(self, aufrufe: _Aufrufe, *, gestoerte: bool) -> None:
+        """Faellige Stufen schreiben, von unten nach oben; ohne `gestoerte` nur die gesunden."""
         for art in ("bereich", "space", "system"):
             # je Ebene neu gerechnet: eine neue Kurzfassung darunter aendert den Fingerabdruck
-            for stufe in self.stufen():
-                if stufe.art != art or not self.faellig(stufe):
+            for stufe in self.faellige():
+                name, fingerabdruck = stufe.kennung, stufe.fingerabdruck
+                if stufe.art != art or name in self.gescheiterte_stufen or (
+                        not gestoerte and self.stoerungen.gestoert(name, fingerabdruck)):
                     continue
-                if self._stufentext(stufe.fingerabdruck) is None and not self.darf_rufen(erstlauf=False):
+                if self._stufentext(fingerabdruck) is None and (
+                        self.ruht(name, fingerabdruck) or not self.darf_rufen(erstlauf=False)):
                     continue
                 if self.zeit_vorbei():
                     return
-                alt = self.stufen_stand.get(stufe.kennung) or Eintrag("offen")
-                antwort, grund, _ = baum.stufe_schreiben(
-                    stufe, aufrufe.kanten(stufe, self.bereich), self._alter_text(alt), self.konfig, self.e,
+                alt = self.stufen_stand.get(name) or Eintrag("offen")
+                antwort, grund, aus_speicher = baum.stufe_schreiben(
+                    stufe, aufrufe.kanten(stufe, self.bereich), self._alter_text(name, alt), self.konfig, self.e,
                     laufzeit=self.laufzeit, budget=self.budget, jetzt=self.jetzt)
-                if not self.angenommen(grund):
+                if not self.angenommen(name, fingerabdruck, grund, aus_speicher):
                     continue
                 if antwort is None:
-                    self.stufen_stand[stufe.kennung] = _gescheitert(alt, stufe.fingerabdruck, grund)
+                    self.gescheiterte_stufen.add(name)
+                    self._text_aufheben(name, alt)
+                    self.stufen_stand[name] = _gescheitert(alt, fingerabdruck, grund)
                     continue
                 self.n_stufen += 1
-                self.stufen_stand[stufe.kennung] = Eintrag("fertig", stufe.fingerabdruck, antwort["kurz"], self.lauf)
+                self.stufen_stand[name] = Eintrag("fertig", fingerabdruck, antwort["kurz"], self.lauf)
 
-    def _alter_text(self, x: Eintrag) -> dict[str, str]:
-        """Letzte Fassung einer Stufe; nach einem Fehlversuch steht nur noch ihre Kurzfassung im Stand."""
-        return self._stufentext(x.fingerabdruck) or ({"kurz": x.kurz} if x.kurz else {})
+    def _text_aufheben(self, kennung: str, alt: Eintrag) -> None:
+        """Vor dem ersten Fehlversuch den letzten guten Text unter der Kennung der Stufe merken: danach steht im Stand
+        der Fingerabdruck, an dem sie scheitert, und ueber ihn ist der Text nicht mehr zu finden."""
+        text = self._stufentext(alt.fingerabdruck)
+        if text is None:
+            return
+        merkmal = speicher.schluessel(LETZTER_TEXT, kennung)
+        self._texte[merkmal] = text
+        try:
+            speicher.antwort_merken(self.konfig, merkmal, json.dumps(text, ensure_ascii=False, sort_keys=True))
+        except OSError as fehler:
+            self.melden(f"Aufbau: letzter Text von {kennung} nicht gemerkt ({type(fehler).__name__})")
+
+    def _alter_text(self, kennung: str, x: Eintrag) -> dict[str, str]:
+        """Letzte gute Fassung einer Stufe, auch nach Fehlversuchen."""
+        return (self._stufentext(x.fingerabdruck) or self._text_holen(speicher.schluessel(LETZTER_TEXT, kennung))
+                or ({"kurz": x.kurz} if x.kurz else {}))
 
     # ----- Seiten -----
 
     def seiten_ablegen(self, graph: Graph, karten_hinweis: str) -> None:
-        texte = {s.kennung: self._alter_text(self.stufen_stand[s.kennung]) for s in self.stufen()
+        texte = {s.kennung: self._alter_text(s.kennung, self.stufen_stand[s.kennung]) for s in self.stufen()
                  if s.kennung in self.stufen_stand}
         notizen = seiten.bauen(
             self.dateien, self.bereich, texte, graph, stand_hinweis=seiten_hinweis(karten_hinweis),
@@ -535,8 +610,10 @@ class _Schritt:
                 self.commit = fehler.sha
             self.melden(f"Aufbau: Commit gescheitert ({karte._grund(fehler)}) – Stand auf dem committeten Inhalt")
             self.abbrechen("commit")
+            self.stoerungen.pause_beginnen("commit")
         else:
             marke.unlink(missing_ok=True)
+            self.stoerungen.commit_gelungen()
 
     # ----- Ablauf -----
 
@@ -546,9 +623,13 @@ class _Schritt:
         self.abgleichen()
         graph, hinweis = karte.karte(self.konfig, self.e, self.hb, melden=self.melden)
         aufrufe = _Aufrufe(graph)
-        self.beschreiben(aufrufe)
-        if self.abbruch != "zeit":
-            self.stufen_schreiben(aufrufe)
+        for gestoerte in (False, True):  # was zuletzt gestoert war, erst nach allem Gesunden
+            for arbeit in (self.beschreiben, self.stufen_schreiben):
+                if self.abbruch != "zeit":
+                    arbeit(aufrufe, gestoerte=gestoerte)
+        if self.uebergangen:
+            namen = ", ".join(sorted(self.uebergangen))
+            self.melden(f"Aufbau: nach wiederholter Störung 24 Stunden übergangen: {namen}")
         self.seiten_ablegen(graph, hinweis)
         self.committen()
         self._merken()
@@ -556,7 +637,7 @@ class _Schritt:
     def _merken(self) -> None:
         offen = self.offene()
         uebrig = (self.abbruch is not None or self.unlesbar or any(rel in self.geaendert for rel in offen)
-                  or any(self.faellig(s) for s in self.stufen()))
+                  or bool(self.faellige()))
         _atomar(_merker_pfad(self.konfig), json.dumps(
             {**_merker_kopf(self.konfig, self.e, self.hb), "arbeit_uebrig": uebrig, "wartend": len(offen)},
             ensure_ascii=False, indent=1, sort_keys=True) + "\n")
