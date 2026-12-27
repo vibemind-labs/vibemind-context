@@ -52,6 +52,7 @@ def welt(repos: Repos) -> Repos:  # noqa: F811
     """`origin/main` von `sub` bekommt dienst.py; der Arbeitszweig bleibt ohne sie und hat neu.py."""
     _commit(repos.gegenstelle, "dienst.py", DIENST)
     _commit(repos.sub, "neu.py", "def neu():\n    return 2\n")
+    _commit(repos.aussen, "config/dienste.yaml", "dienste: {}\n")  # ohne Register waere jede Karte unvollstaendig
     return dataclasses.replace(repos, sha_origin_main=_sha(repos.gegenstelle))
 
 
@@ -75,6 +76,20 @@ def bau_kaputt(monkeypatch: pytest.MonkeyPatch) -> None:
         raise bauen.BauFehler("kaputt")
 
     monkeypatch.setattr(bauen, "graph_bauen", wirft)
+
+
+@pytest.fixture
+def extraktor_kaputt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zwei Extraktoren werfen im echten `graph_bauen`; der Bau laeuft weiter und meldet Pruefpunkte."""
+    def wirft(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("Extraktor")
+
+    monkeypatch.setattr(bauen.routen, "routen_extrahieren", wirft)
+    monkeypatch.setattr(bauen.mcp_werkzeuge, "mcp_werkzeuge", wirft)
+    monkeypatch.setattr(bauen.compose_ex, "compose_lesen", wirft)
+
+
+FEHLERZEILE = "Karte: 3 Fehlerpunkt(e) beim Bau (compose_fehler, extraktor_fehler) – unvollständig"
 
 
 # ---------- Karte am Hauptzweig ----------
@@ -230,6 +245,42 @@ def test_ohne_jede_karte_leerer_graph_mit_hinweis(welt, bau_kaputt, inhalt):
     assert not graph.knoten and not graph.kanten and hinweis == "keine Karte verfügbar"
 
 
+# ---------- Meldungen ----------
+
+def test_vollstaendige_karte_meldet_nichts(welt):
+    zeilen: list[str] = []
+    e, hb = _einst(welt.konfig), _hb(welt)
+    for _ in range(2):  # gebaut, dann gemerkt
+        karte(welt.konfig, e, hb, melden=zeilen.append)
+    assert zeilen == []
+
+
+def test_gescheiterter_bau_meldet_typ_und_gekuerzten_text(welt, monkeypatch):
+    geheim = "ghp_" + "a" * 36
+
+    def wirft(*_: Any, **__: Any) -> Any:
+        # der Schluessel liegt auf der Kuerzungsgrenze: erst schwaerzen, dann kuerzen
+        raise ValueError("kaputte\nZeile " + "x" * 165 + " " + geheim + " " + "y" * 300)
+
+    monkeypatch.setattr(bauen, "graph_bauen", wirft)
+    _loop_graph(welt)
+    zeilen: list[str] = []
+    assert karte(welt.konfig, _einst(welt.konfig), _hb(welt), melden=zeilen.append)[1] == "Stand des Loops ccccccc"
+    assert len(zeilen) == 1 and "\n" not in zeilen[0]
+    assert "ValueError: kaputte Zeile xxx" in zeilen[0] and "ghp_" not in zeilen[0] and "yyy" not in zeilen[0]
+    assert len(zeilen[0]) < 300
+
+
+def test_teilweise_gescheiterter_bau_wird_gemeldet_auch_aus_dem_speicher(welt, bauten, extraktor_kaputt):
+    e, hb = _einst(welt.konfig), _hb(welt)
+    erwartet = f"Hauptzweig {welt.sha_origin_main[:7]}, unvollständig"
+    for _ in range(2):
+        zeilen: list[str] = []
+        graph, hinweis = karte(welt.konfig, e, hb, melden=zeilen.append)
+        assert zeilen == [FEHLERZEILE] and hinweis == erwartet and "sub/dienst.py" in _dateien(graph)
+    assert bauten == [["a"]]
+
+
 # ---------- Messbefehl ----------
 
 def _messen(r: Repos, *mehr: str) -> int:
@@ -242,12 +293,22 @@ def test_graph_messen_gibt_json(welt, bauten, capsys):
     assert _messen(welt, "--spaces", "a") == 0  # misst immer einen frischen Bau
     zeilen = capsys.readouterr().out
     daten, ende = json.JSONDecoder().raw_decode(zeilen)
-    assert json.loads(zeilen[ende:]).keys() == daten.keys() == {"dauer_s", "speicher_mb", "knoten", "kanten", "stand"}
+    assert json.loads(zeilen[ende:]).keys() == daten.keys() == {
+        "dauer_s", "speicher_mb", "knoten", "kanten", "stand", "fehlerpunkte"}
+    assert daten["fehlerpunkte"] == 0
     assert daten["dauer_s"] >= 0 and daten["speicher_mb"] > 1
     assert daten["knoten"] > 0 and daten["kanten"] > 0
     assert daten["stand"] == f"Hauptzweig {welt.sha_origin_main[:7]}"
     assert len(bauten) == 2
     assert not (stand.lokaler_ordner(welt.konfig) / stand.SPERRE_DATEI).exists()
+
+
+def test_graph_messen_zeigt_fehlerpunkte(welt, extraktor_kaputt, capsys):
+    assert _messen(welt, "--spaces", "a") == 0
+    aus = capsys.readouterr()
+    daten = json.loads(aus.out)
+    assert daten["fehlerpunkte"] == 3 and daten["stand"].endswith(", unvollständig")
+    assert FEHLERZEILE in aus.err
 
 
 def test_graph_messen_ohne_lesbaren_speicher_ist_null(welt, monkeypatch, capsys):

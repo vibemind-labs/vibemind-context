@@ -17,6 +17,9 @@ import ctypes
 import hashlib
 import json
 import sys
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -25,16 +28,39 @@ from ..extraktoren import ereignisse as ereignisse_ex
 from ..extraktoren import sql as sql_ex
 from ..graph import Graph, mit_schlank
 from ..konfig import Konfig
+from ..schluessel import schwaerzen
 from ..schreibvorgang import GRAPH_JSON, SUBMODUL
 from ..stand import lokaler_ordner, stand_laden, vollgraph_laden
 from .einstellung import AufbauEinstellung
 from .hauptbaum import Hauptbaum
 
-__all__ = ["karte", "neu_bauen", "speicher_spitze_mb"]
+__all__ = ["Bau", "karte", "neu_bauen", "speicher_spitze_mb"]
 
 DATEI = "aufbau-karte-"
 KARTEN_FASSUNG = "1"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren aendert
 KEINE_KARTE = "keine Karte verfügbar"
+MAX_GRUND = 200
+
+
+@dataclass(frozen=True)
+class Bau:
+    """Am Hauptbaum gebaute Karte. `fehler`: Pruefpunkte `*_fehler` des Baus je Art; ein gescheiterter Extraktor bricht
+    ihn nicht ab, der Karte fehlen dann seine Knoten und Kanten."""
+
+    graph: Graph
+    hinweis: str
+    fehler: Mapping[str, int]
+
+    @property
+    def fehlerpunkte(self) -> int:
+        return sum(self.fehler.values())
+
+    @property
+    def meldung(self) -> str | None:
+        """Eine Zeile zu den Fehlerpunkten; None bei einer vollstaendigen Karte."""
+        if not self.fehler:
+            return None
+        return f"Karte: {self.fehlerpunkte} Fehlerpunkt(e) beim Bau ({', '.join(sorted(self.fehler))}) – unvollständig"
 
 
 def _repo_von(hb: Hauptbaum, space: str) -> str:
@@ -54,13 +80,15 @@ def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
     return lokaler_ordner(konfig) / f"{DATEI}{hashlib.sha256(schluessel.encode('utf-8')).hexdigest()[:12]}.json"
 
 
-def _hinweis(e: AufbauEinstellung, hb: Hauptbaum) -> str:
-    """Stand des Repos, in dem der erste Space liegt (ohne Space: aussen)."""
+def _als_bau(graph: Graph, fehler: Mapping[str, int], e: AufbauEinstellung, hb: Hauptbaum) -> Bau:
+    """Der Hinweis nennt den Stand des Repos, in dem der erste Space liegt (ohne Space: aussen)."""
     repo = _repo_von(hb, e.spaces[0]) if e.spaces else ""
-    return f"{'Hauptzweig' if hb.quelle.get(repo) == 'hauptzweig' else 'HEAD'} {hb.commits[repo][:7]}"
+    art = "Hauptzweig" if hb.quelle.get(repo) == "hauptzweig" else "HEAD"
+    return Bau(graph, f"{art} {hb.commits[repo][:7]}{', unvollständig' if fehler else ''}", fehler)
 
 
-def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> Graph:
+def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> tuple[Graph, dict[str, int]]:
+    """(Graph, Zahl der `*_fehler`-Pruefpunkte je Art)."""
     mess = hb.konfig
     spaces = sorted(set(e.spaces))
     unbekannt = [n for n in spaces if n not in mess.spaces]
@@ -71,17 +99,19 @@ def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> Graph:
     sql_defs = sql_ex.sql_definitionen(mess)[0]
     manifeste = {n: korpus.manifest_bauen(mess.spaces[n], mess, hb.commits[_repo_von(hb, n)])
                  for n in spaces}
-    graph, _ = bauen.graph_bauen(mess, spaces, basis, manifeste, sql_defs=sql_defs,
-                                 commit_aussen=hb.commits[""], commit_sub=hb.commits.get(SUBMODUL, ""))
+    graph, punkte = bauen.graph_bauen(mess, spaces, basis, manifeste, sql_defs=sql_defs,
+                                      commit_aussen=hb.commits[""], commit_sub=hb.commits.get(SUBMODUL, ""))
     graph = render_ketten.belege_auffrischen(graph, manifeste, mess, sql_defs)
     bauen.ereignisse_einbauen(graph, ereignisse_ex.ereignisse_lesen(mess, hb.wurzel) if mess.ereignisse else [])
-    return graph
+    return graph, dict(Counter(p.art for p in punkte if p.art.endswith("_fehler")))
 
 
-def _merken(ziel: Path, graph: Graph) -> None:
-    """Karte ablegen und aeltere entfernen (auch halb geschriebene). Ein Fehler kostet nur einen Neubau."""
+def _merken(ziel: Path, graph: Graph, fehler: Mapping[str, int]) -> None:
+    """Karte mit ihren Fehlerpunkten ablegen und aeltere entfernen (auch halb geschriebene). Ein Fehler kostet nur
+    einen Neubau."""
     try:
-        graph.speichern(ziel, datetime.now().astimezone().isoformat())
+        graph.speichern(ziel, datetime.now().astimezone().isoformat(),
+                        zusatz={"fehlerpunkte": dict(fehler)})
         for alt in ziel.parent.glob(f"{DATEI}*.json*"):
             if alt != ziel:
                 alt.unlink(missing_ok=True)
@@ -89,18 +119,25 @@ def _merken(ziel: Path, graph: Graph) -> None:
         pass
 
 
-def neu_bauen(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> tuple[Graph, str]:
+def neu_bauen(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Bau:
     """Karte ohne Blick in den Zwischenspeicher am Hauptbaum bauen und ablegen. Wirft, wenn der Bau scheitert."""
-    graph = _bauen(e, hb)
-    _merken(_pfad(konfig, e, hb), graph)
-    return graph, _hinweis(e, hb)
+    graph, fehler = _bauen(e, hb)
+    _merken(_pfad(konfig, e, hb), graph, fehler)
+    return _als_bau(graph, fehler, e, hb)
 
 
-def _gemerkt(ziel: Path) -> Graph | None:
+def _gemerkt(ziel: Path) -> tuple[Graph, dict[str, int]] | None:
     try:
-        return Graph.laden(ziel)
+        doc = json.loads(ziel.read_text(encoding="utf-8"))
+        return Graph.aus_doc(doc), {str(art): int(n) for art, n in doc["fehlerpunkte"].items()}
     except Exception:  # noqa: BLE001 - fehlt oder unlesbar: neu bauen
         return None
+
+
+def _grund(fehler: Exception) -> str:
+    """Fehlertyp und Meldung in einer Zeile; erst schwaerzen, dann kuerzen (sonst bliebe ein halber Schluessel)."""
+    text = " ".join(schwaerzen(str(fehler)).split())
+    return f"{type(fehler).__name__}: {text[:MAX_GRUND]}" if text else type(fehler).__name__
 
 
 def _karte_des_loops(konfig: Konfig) -> tuple[Graph, str]:
@@ -118,17 +155,26 @@ def _karte_des_loops(konfig: Konfig) -> tuple[Graph, str]:
     return graph, f"Stand des Loops {commit[:7]}"
 
 
-def karte(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> tuple[Graph, str]:
+def karte(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, *,
+          melden: Callable[[str], None] | None = None) -> tuple[Graph, str]:
     """(Karte, Stand-Hinweis fuer die Seiten): `Hauptzweig <sha7>`, `HEAD <sha7>` (Repo ohne Hauptzweig der
-    Gegenstelle) oder `Stand des Loops <sha7>`. Wirft nie: scheitert der Bau am Hauptbaum, gilt die Karte des Loops,
-    ohne sie ein leerer Graph mit `KEINE_KARTE`."""
+    Gegenstelle) oder `Stand des Loops <sha7>`; nach einem teilweise gescheiterten Bau mit `, unvollständig`.
+
+    Scheitert der Bau am Hauptbaum, gilt die Karte des Loops, ohne sie ein leerer Graph mit `KEINE_KARTE`; kein
+    Fehler des Baus wird geworfen. `melden` bekommt je Aufruf hoechstens eine Zeile: den Grund des Rueckfalls oder die
+    Fehlerpunkte der Karte (auch einer gemerkten)."""
+    zeile: str | None = None
+    ergebnis: tuple[Graph, str] | None = None
     if e.karte == "hauptzweig":
         try:
-            graph = _gemerkt(_pfad(konfig, e, hb))
-            return (graph, _hinweis(e, hb)) if graph is not None else neu_bauen(konfig, e, hb)
-        except Exception:  # noqa: BLE001 - jeder Fehler des Baus fuehrt auf die Karte des Loops
-            pass
-    return _karte_des_loops(konfig)
+            gemerkt = _gemerkt(_pfad(konfig, e, hb))
+            bau = _als_bau(*gemerkt, e, hb) if gemerkt is not None else neu_bauen(konfig, e, hb)
+            ergebnis, zeile = (bau.graph, bau.hinweis), bau.meldung
+        except Exception as fehler:  # noqa: BLE001 - jeder Fehler des Baus fuehrt auf die Karte des Loops
+            zeile = f"Karte: Bau am Hauptbaum gescheitert, es gilt die Karte des Loops ({_grund(fehler)})"
+    if zeile is not None and melden is not None:
+        melden(zeile)
+    return ergebnis if ergebnis is not None else _karte_des_loops(konfig)
 
 
 # ---------- Messung ----------

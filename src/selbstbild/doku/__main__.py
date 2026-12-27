@@ -395,10 +395,13 @@ def _graph_messen(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int
             return 2
         hb = hauptbaum.bereitstellen(konfig, jetzt=_jetzt(w))
         start = time.perf_counter()
-        graph, stand = karte.neu_bauen(konfig, e, hb)
+        bau = karte.neu_bauen(konfig, e, hb)
         dauer = time.perf_counter() - start
+    if bau.meldung is not None:  # ein unvollstaendiger Bau ist schneller und kleiner als ein echter
+        print(bau.meldung, file=sys.stderr)
     print(json.dumps({"dauer_s": round(dauer, 1), "speicher_mb": karte.speicher_spitze_mb(),
-                      "knoten": len(graph.knoten), "kanten": len(graph.kanten), "stand": stand},
+                      "knoten": len(bau.graph.knoten), "kanten": len(bau.graph.kanten), "stand": bau.hinweis,
+                      "fehlerpunkte": bau.fehlerpunkte},
                      ensure_ascii=False, indent=1))
     return 0
 

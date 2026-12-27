@@ -9,11 +9,11 @@ Der Aufbau-Schritt beschreibt Dateien, Ordner und Spaces von unten nach oben, am
 
 Befehl: `python -m selbstbild doku aufbau <wurzel> --graph-messen --spaces sales-claw`
 
-Der Befehl baut immer frisch und läuft unter der Sperre des Loops. Ist sie belegt, endet er mit Exit 2. `dauer_s` zählt nur den Bau samt Ablegen, nicht das Holen und Auschecken. `speicher_mb` ist die Spitze des ganzen Prozesses.
+Der Befehl baut immer frisch und läuft unter der Sperre des Loops. Ist sie belegt, endet er mit Exit 2. `dauer_s` zählt nur den Bau samt Ablegen, nicht das Holen und Auschecken. `speicher_mb` ist die Spitze des ganzen Prozesses. Sind `fehlerpunkte` nicht 0, ist die Karte unvollständig: Einzelne Datensätze oder ganze Extraktoren sind gescheitert (Arten auf stderr). Fehlt ein ganzer Extraktor, taugt die Messung nicht für die Entscheidung.
 
-| Stand | Dauer (s) | Speicher (MB) | Knoten | Kanten |
-|---|---|---|---|---|
-| | | | | |
+| Stand | Dauer (s) | Speicher (MB) | Knoten | Kanten | Fehlerpunkte |
+|---|---|---|---|---|---|
+| | | | | | |
 
 **Regel:** Über 120 s oder über 1024 MB gilt `karte: loop` (die vorhandene Karte des Loops, die Seiten nennen deren Stand), sonst `karte: hauptzweig`.
 
