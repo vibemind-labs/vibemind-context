@@ -292,7 +292,8 @@ def _buchen(budget: Any, agent: str, ergebnis: str, start: float, jetzt: datetim
 
 def abo_aufruf(prompt: str, konfig: Konfig, agent: str, *, laufzeit: Callable[..., Any] = subprocess.run,
                budget: Any = None, jetzt: datetime | None = None,
-               annehmen: Callable[[str], str | None] | None = None) -> tuple[str | None, str]:
+               annehmen: Callable[[str], str | None] | None = None,
+               modell: str | None = None) -> tuple[str | None, str]:
     """Ein Abo-Aufruf `claude -p` (Task 9: gemeinsamer Weg fuer Judge und erzaehlte Rowboat-Seiten); wirft nie.
 
     Ablauf: Budget-Modul laden (fehlt es -> `budget:modul_fehlt`, kein Aufruf), Arbeitsordner `aufruf_ordner()`
@@ -302,7 +303,9 @@ def abo_aufruf(prompt: str, konfig: Konfig, agent: str, *, laufzeit: Callable[..
 
     `annehmen(text)`: Pruefung der Antwort; None = angenommen, sonst der Grund (wird zurueckgegeben, gebucht als
     `fehler`); wirft `annehmen`, gilt `ungueltig:<Typ>` (Fix-Runde 1: nach `pruefen` wirft der Aufruf nie). Rueckgabe `(text, "ok")` oder `(None, grund)` mit `budget:<grund> | timeout | exit:<n> | ungueltig |
-    nicht_gefunden | oserror:<Typ>` oder dem Grund von `annehmen`."""
+    nicht_gefunden | oserror:<Typ>` oder dem Grund von `annehmen`.
+
+    `modell`: Modell dieses Aufrufs; None = `konfig.judge_modell`."""
     if budget is None:
         budget, grund = budget_laden(konfig)
         if budget is None:
@@ -318,8 +321,8 @@ def abo_aufruf(prompt: str, konfig: Konfig, agent: str, *, laufzeit: Callable[..
     # Ruling 40: der Judge braucht keine Werkzeuge, der Quelltext ist nicht vertrauenswuerdig -> `--tools ""`
     # schaltet alle eingebauten Werkzeuge ab. `--tools` nimmt mehrere Werte: es bleibt das letzte Argument,
     # der Prompt kommt nur ueber stdin.
-    argv = [str(konfig.claude_bin), "-p", "--output-format", "json", "--model", konfig.judge_modell,
-            "--strict-mcp-config", "--tools", ""]
+    argv = [str(konfig.claude_bin), "-p", "--output-format", "json", "--model",
+            konfig.judge_modell if modell is None else modell, "--strict-mcp-config", "--tools", ""]
     start = time.monotonic()
     try:
         fertig = laufzeit(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
