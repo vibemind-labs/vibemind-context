@@ -24,8 +24,8 @@ from ..stand import lokaler_ordner
 from .einheiten import Einheit
 
 __all__ = [
-    "FASSUNG", "STAND_ORDNER", "Abgleich", "Eintrag", "abgleichen", "antwort_holen", "antwort_merken", "schluessel",
-    "stand_laden", "stand_pfad", "stand_text",
+    "FASSUNG", "STAND_ORDNER", "Abgleich", "Eintrag", "abgleichen", "antwort_holen", "antwort_merken",
+    "antwort_schluessel", "schluessel", "stand_laden", "stand_pfad", "stand_text",
 ]
 
 FASSUNG = "1"  # Prompt-Fassung; eine Aenderung macht den Antwort-Speicher kalt
@@ -88,6 +88,12 @@ def antwort_holen(konfig: Konfig, schluessel: str) -> str | None:
         if e.get("schluessel") == schluessel and isinstance(antwort, str):
             treffer = antwort  # der letzte Eintrag gewinnt
     return treffer
+
+
+def antwort_schluessel(konfig: Konfig) -> frozenset[str]:
+    """Schluessel aller gemerkten Antworten: fuer viele Fragen auf einmal, ohne die Datei je Frage zu lesen."""
+    return frozenset(str(e["schluessel"]) for e in _objekte(_antworten_pfad(konfig))
+                     if isinstance(e.get("schluessel"), str) and isinstance(e.get("antwort"), str))
 
 
 def antwort_merken(konfig: Konfig, schluessel: str, antwort: str) -> None:

@@ -16,10 +16,13 @@
                                       (mit Sicherung des lokalen Zustands) oder zurueck (siehe aufgabe.py)
     aufbau --graph-messen [--spaces a,b] [--zweig REPO=ZWEIG ...]
                                       Karte am Hauptzweig frisch bauen; Dauer und Speicher als JSON auf stdout
+    aufbau --status [--spaces a,b] [--zweig REPO=ZWEIG ...]
+                                      Zahlen je Space, Budget heute und Stand des Hauptbaums als JSON (nur lesend)
+    aufbau --einmal                   ein Aufbau-Schritt unter der Sperre; Ergebnis als JSON, Exit 0 auch bei Abbruch
     (tick rotiert vorher logs/doku-loop.log ab 5 MB nach .1, auch waehrend die Aufgabe hinein umleitet)
 
-Exit-Codes: 0 ok (auch uebersprungen), 1 Fehler, 2 Konfigfehler (bei `aufbau` auch: Sperre belegt). Ausgabe deutsch,
-eine Zeile je Schritt; es werden nie Dateiinhalte oder Schluessel ausgegeben.
+Exit-Codes: 0 ok (auch uebersprungen), 1 Fehler, 2 Konfigfehler (bei `aufbau` auch: Sperre belegt, Schritt aus).
+Ausgabe deutsch, eine Zeile je Schritt; es werden nie Dateiinhalte oder Schluessel ausgegeben.
 """
 
 from __future__ import annotations
@@ -95,6 +98,9 @@ def _parser() -> argparse.ArgumentParser:
     schritt = b.add_mutually_exclusive_group(required=True)
     schritt.add_argument("--graph-messen", action="store_true",
                          help="Karte am Hauptzweig frisch bauen, Dauer und Speicher als JSON auf stdout")
+    schritt.add_argument("--status", action="store_true", help="Zahlen, Budget und Stand als JSON (nur lesend)")
+    schritt.add_argument("--einmal", action="store_true",
+                         help="ein Schritt mit den Einstellungen der Regeldatei (ruft das Modell, committet den Stand)")
     b.add_argument("--spaces", metavar="A,B", help="diese Spaces statt doku.aufbau.spaces (nur lesende Befehle)")
     b.add_argument("--zweig", metavar="REPO=ZWEIG", action="append",
                    help="Bezugszweig eines Repos, wiederholbar, statt doku.aufbau.zweige (nur lesende Befehle); "
@@ -426,9 +432,37 @@ def _graph_messen(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int
     return 0
 
 
+def _aufbau_status(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
+    from .aufbau import lauf  # laedt den Judge: nur, wenn der Befehl ihn braucht
+
+    daten = lauf.status(konfig, _aufbau_einstellung(konfig, args), jetzt=_jetzt(w), budget=w.get("budget"))
+    print(json.dumps(daten, ensure_ascii=False, indent=1))
+    return 0
+
+
+def _aufbau_einmal(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
+    """Ein Schritt mit den Einstellungen der Regeldatei; Meldungen auf stderr, stdout nur das JSON."""
+    from .aufbau import lauf
+
+    if not einstellung(konfig).aktiv:
+        raise KonfigFehler("doku.aufbau.aktiv ist false – kein Schritt")
+    if args.spaces is not None or args.zweig is not None:
+        print("Hinweis: --spaces und --zweig gelten nicht für --einmal", file=sys.stderr)
+    with tk.sperre(konfig.marker.parent) as frei:
+        if not frei:
+            print("Sperre: ein anderer Lauf hält tick.lock – kein Schritt", file=sys.stderr)
+            return 2
+        erg = lauf.schritt(konfig, jetzt=_jetzt(w), melden=lambda zeile: print(zeile, file=sys.stderr),
+                           **{k: w[k] for k in ("laufzeit", "budget") if k in w})
+    print(json.dumps(dataclasses.asdict(erg), ensure_ascii=False, indent=1))
+    return 0
+
+
 def _aufbau(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
-    """Selbstdoku Stufe 1: ein Modus je Aufruf (Pflichtgruppe im Parser); bisher nur `--graph-messen`."""
-    return _graph_messen(konfig, args, w)
+    """Selbstdoku Stufe 1: ein Modus je Aufruf (Pflichtgruppe im Parser)."""
+    if args.status:
+        return _aufbau_status(konfig, args, w)
+    return _aufbau_einmal(konfig, args, w) if args.einmal else _graph_messen(konfig, args, w)
 
 
 BEFEHLE: dict[str, Callable[[Konfig, argparse.Namespace, Werkzeuge], int]] = {

@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 from doku_vm import laden as konfig_laden
 
-from selbstbild.doku import rowboat, rowboat_seiten
+from selbstbild.doku import rowboat, rowboat_erzaehlt, rowboat_seiten
 from selbstbild.doku import tick as tk
+from selbstbild.doku.aufbau import lauf as aufbau_lauf
 from selbstbild.doku.aufbau import seiten
 from selbstbild.doku.aufbau.speicher import Eintrag
 from selbstbild.doku.graph import Graph, Kante, Knoten, kante_id
@@ -33,7 +34,7 @@ TEXTE = {
 
 @pytest.fixture
 def konfig(tmp_path: Path) -> Konfig:
-    return dataclasses.replace(konfig_laden(), marker=tmp_path / "lokal" / "anstoss")
+    return dataclasses.replace(konfig_laden(), marker=tmp_path / "lokal" / "anstoss", rowboat_wissen=tmp_path / "wissen")
 
 
 def _fertig(kurz: str = "Tut etwas.") -> Eintrag:
@@ -370,7 +371,30 @@ def test_ablage_haelt_nur_den_letzten_ordner(konfig):
     assert len(_ordner(konfig)) == 2 and set(_ordner(konfig)) & erster == {fremd}
 
 
+def _systemseite(konfig: Konfig) -> Path:
+    return konfig.rowboat_wissen / konfig.rowboat_notizen / seiten.SYSTEM_REL
+
+
+def _systemseite_da(konfig: Konfig) -> None:
+    _systemseite(konfig).parent.mkdir(parents=True)
+    _systemseite(konfig).touch()
+
+
+def test_offen_fuer_rowboat_wenn_die_systemseite_fehlt(konfig):
+    """Ausschalten raeumt die Seiten aus dem Notizordner; nach dem Einschalten kommen sie wieder."""
+    seiten.ablegen(konfig, _notizen(), ["z"])
+    seiten.geschrieben_merken(konfig)
+    assert seiten.offen_fuer_rowboat(konfig) is True
+    _systemseite_da(konfig)
+    assert seiten.offen_fuer_rowboat(konfig) is False
+    _systemseite(konfig).unlink()
+    seiten.ablegen(konfig, [], ["z"])  # keine Seite abgelegt: nichts, was fehlen koennte
+    seiten.geschrieben_merken(konfig)
+    assert seiten.offen_fuer_rowboat(konfig) is False
+
+
 def test_offen_fuer_rowboat_nur_nach_aenderung(konfig):
+    _systemseite_da(konfig)
     assert seiten.offen_fuer_rowboat(konfig) is False
     seiten.geschrieben_merken(konfig)  # ohne Ablage: nichts zu merken
     assert seiten.ablegen(konfig, _notizen(), ["z"]) is True
@@ -441,6 +465,7 @@ def test_kaputte_ablage_loescht_keine_geschriebene_seite(konfig, tmp_path, schad
 
 @pytest.mark.parametrize("schaden", SCHAEDEN)
 def test_ablegen_heilt_eine_kaputte_ablage(konfig, schaden):
+    _systemseite_da(konfig)
     seiten.ablegen(konfig, _notizen(), ["z"])
     seiten.geschrieben_merken(konfig)
     schaden(konfig)
@@ -475,8 +500,10 @@ def aufruf(monkeypatch):
 
 
 @pytest.fixture
-def bereit(fx):  # noqa: F811
-    """Geseedet, erster Lauf vorbei; der naechste Lauf hat keine Aenderung."""
+def bereit(fx, monkeypatch):  # noqa: F811
+    """Geseedet, erster Lauf vorbei; der naechste Lauf hat keine Aenderung. Ohne den Aufbau-Schritt: hier legen die Tests
+    die Seiten selbst ab (der Schritt im Tick: `test_doku_aufbau_lauf.py`)."""
+    monkeypatch.setattr(aufbau_lauf, "schritt", lambda *_a, **_kw: None)
     _seed(fx)
     _anstoss(fx)
     _tick(fx)
@@ -625,3 +652,32 @@ def test_trockenlauf_merkt_nichts(bereit, aufruf):
     geschrieben, _ = lauf._notizen_aufruf(Graph.laden(fx.repo / tk.GRAPH_JSON), trocken=True)
     assert len([p for p in geschrieben if "Aufbau" in p.parts]) == 3
     assert not (_doku(fx) / "Aufbau").exists() and seiten.offen_fuer_rowboat(fx.konfig) is True
+
+
+def test_seiten_kommen_nach_aus_und_einschalten_wieder(bereit):
+    fx = _aktiv(bereit)
+    seiten.ablegen(fx.konfig, _notizen(), [])
+    _tick(fx)
+    vorher = _im_ordner(fx.konfig.rowboat_wissen)
+    an, fx.konfig = fx.konfig, dataclasses.replace(fx.konfig, aufbau={"aktiv": False})
+    (_doku(fx) / "Index.md").unlink()  # ein Notizen-Lauf ohne Aufbau raeumt die Seiten weg
+    _anstoss(fx)
+    _tick(fx)
+    assert _im_ordner(fx.konfig.rowboat_wissen) == {}
+    fx.konfig = an
+    _anstoss(fx)
+    assert _tick(fx).uebersprungen == "keine_aenderung"
+    assert _im_ordner(fx.konfig.rowboat_wissen) == vorher and len(vorher) == 3
+
+
+def test_aufbau_seiten_stehen_hinter_den_erzaehlten(bereit, aufruf):
+    """Der Schreiber geht die Liste der Reihe nach durch: ein Fehler an einer Aufbau-Seite trifft keine erzaehlte."""
+    fx = _aktiv(bereit)
+    seiten.ablegen(fx.konfig, _notizen(), [])
+    lauf = tk._Lauf(fx.konfig, jetzt=tk.datetime.now().astimezone(), erzwingen=False, laufzeit=lambda *_a: None,
+                    ohne_llm=True, budget=None, drift=lambda _r: set(), manifest_bauer=lambda *_a: None,
+                    nach_tick=None, melden=lambda _z: None)
+    erzaehlt = rowboat_erzaehlt.SeitenErgebnis(zusatz=[Notiz("Spaces/a.md", "erzaehlt")])
+    lauf._notizen_aufruf(Graph.laden(fx.repo / tk.GRAPH_JSON), trocken=True, erzaehlt=erzaehlt)
+    assert aufruf[-1][0] == [rowboat_seiten.MITBAUEN_REL, rowboat_seiten.ZUSTAND_REL, "Spaces/a.md",
+                             *sorted(n.rel for n in _notizen())]

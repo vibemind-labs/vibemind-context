@@ -766,7 +766,6 @@ class _Lauf:
         zusatz: list[object] = list(rowboat_seiten.seiten(
             graph, self.repo, {"offen": rowboat.offene_ohne_erledigte(liste["offen"], vermerke)},
             ordner=konfig.rowboat_notizen, fehler=punkte, ausgefallen=ausgefallen, aufbau=aufbau_zustand))
-        zusatz += aufbau
         ausgefallen += aufbau_ausgefallen
         links = rowboat_seiten.index_links(konfig.rowboat_notizen)
         systemseite = konfig.rowboat_wissen / konfig.rowboat_notizen / aufbau_seiten.SYSTEM_REL
@@ -778,6 +777,7 @@ class _Lauf:
             if rowboat_erzaehlt.WAS_IST_REL in erzaehlt.vorhanden:  # Fix-Runde 1 (Minor 7): erst, wenn es sie gibt
                 links = [f"[[{konfig.rowboat_notizen}/{rowboat_erzaehlt.WAS_IST_TITEL}]] – was man mit VibeMind "
                          "machen kann", *links]
+        zusatz += aufbau  # zuletzt: ein Schreibfehler an einer Aufbau-Seite haelt keine erzaehlte auf
         geschrieben = rowboat.notizen_schreiben(
             graph, liste["offen"], ledger, konfig.rowboat_wissen, konfig.rowboat_notizen, self.lauf,
             manifest_pfad=rowboat.manifest_pfad(konfig), commits=commits, spitzen=spitzen, vermerke=vermerke,
@@ -2433,6 +2433,23 @@ def _melder(melden: Melden | None) -> Melden:
     return melden if melden is not None else (lambda _zeile: None)
 
 
+def _aufbau_schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any], budget: Any,
+                    uhr: Callable[[], float], melden: Melden) -> None:
+    """Selbstdoku Stufe 1: der Aufbau-Schritt nach dem Lauf, unter derselben Sperre. Wirft nie; ist er aus, kostet er nur
+    den Blick in die Einstellung (`aufbau.lauf` laedt den Judge und wird deshalb erst hier importiert)."""
+    try:
+        if not aufbau_einstellung(konfig).aktiv:
+            return
+        from .aufbau import lauf as aufbau_lauf
+
+        aufbau_lauf.schritt(konfig, jetzt=jetzt, laufzeit=laufzeit, budget=budget, uhr=uhr, melden=melden)
+    except Exception as fehler:  # noqa: BLE001 - der Schritt darf den Tick nicht umwerfen
+        try:
+            melden(f"Aufbau: {type(fehler).__name__}")
+        except Exception:  # noqa: BLE001 - auch eine gescheiterte Meldung nicht
+            pass
+
+
 def tick(konfig: Konfig, *, jetzt: datetime, erzwingen: bool = False, laufzeit: Callable[..., Any] = subprocess.run,
          ohne_llm: bool = False, budget: Any = None,
          drift: Callable[[Path], set[umschreiben.DriftFehler]] | None = None,
@@ -2460,4 +2477,7 @@ def tick(konfig: Konfig, *, jetzt: datetime, erzwingen: bool = False, laufzeit: 
         if not frei:
             melden("Sperre: ein anderer Lauf hält tick.lock – übersprungen (laeuft_schon)")
             return TickErgebnis(f"{jetzt:%Y-%m-%dT%H:%M:%S}", [], 0, 0, 0, 0, None, "laeuft_schon")
-        return lauf.laufen()
+        ergebnis = lauf.laufen()
+        if not ohne_llm:  # auch nach einem uebersprungenen Lauf; `laufzeit` ist die echte, nicht die zaehlende
+            _aufbau_schritt(konfig, jetzt=jetzt, laufzeit=laufzeit, budget=budget, uhr=uhr, melden=melden)
+        return ergebnis

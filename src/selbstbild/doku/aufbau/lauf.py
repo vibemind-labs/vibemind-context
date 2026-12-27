@@ -1,0 +1,627 @@
+"""Der Aufbau-Schritt als Ganzes: ein Aufruf von `schritt` beschreibt, was offen ist, und committet den Stand.
+
+Ablauf: Hauptbaum bereitstellen, Dateien der Spaces mit dem Stand im Repo abgleichen, Karte, Dateien beschreiben, Stufen
+schreiben, Seiten ablegen, Stand committen. Der Aufrufer haelt die Sperre des Loops (`tick.tick`, `aufbau --einmal`).
+
+Wann ein Modellaufruf erlaubt ist:
+- eine geaenderte Datei (`Abgleich.war_fertig`) und eine faellige Stufe: zu jeder Tageszeit
+- jede andere offene Datei (Erstlauf): nur im Fenster und nur, solange mehr als `reserve` Aufrufe des Tages uebrig sind
+- insgesamt hoechstens `je_lauf` (im Fenster `je_lauf_fenster`) Aufrufe, keiner mehr nach `ZEITGRENZE_S`
+Antworten aus dem Speicher kosten nichts; fuer sie gilt nur die Zeitgrenze.
+
+Lokal liegt `aufbau-stand-<repo>.json`: Commits, Einstellungen und Stand-Dateien des letzten Schritts und ob Arbeit
+uebrig war. Passt alles, endet der naechste Schritt, ohne eine Datei des Space zu lesen.
+
+`AufbauErgebnis.abbruch` nennt den ersten Grund: `kein_space`, `hauptbaum:<grund>`, `budget`, `budget:<grund>`, `zeit`,
+`kopf`, `stand_fremd`, `commit` oder `fehler:<Typ>`. Nach `budget…` und `zeit` wird der Rest trotzdem gespeichert.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import hashlib
+import json
+import re
+import subprocess
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .. import judge, messbaum, umschreiben
+from ..graph import Graph
+from ..konfig import Konfig
+from ..pruefliste import pruefliste_ergaenzen
+from ..schreibvorgang import kopf_pruefen
+from ..stand import _atomar, lokaler_ordner, repo_schluessel, stand_laden
+from ..typen import Pruefpunkt
+from . import baum, beschreiber, diagramm, hauptbaum, karte, seiten, speicher
+from .einheiten import Einheit, bereich_von, einheiten
+from .einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
+from .hauptbaum import Hauptbaum
+from .speicher import Eintrag
+
+__all__ = ["AufbauErgebnis", "schritt", "seiten_hinweis", "status"]
+
+ZEITGRENZE_S = 240
+MAX_FEHLVERSUCHE = 3
+MAX_LISTE = 40  # so viele Zeilen je Aufrufliste im Prompt
+MAX_GRUND = 160
+STUFEN = "_stufen"  # Kennung der Stand-Datei der Stufen
+_COMMIT_IM_HINWEIS = re.compile(r" [0-9a-f]{7}(?=(?:, unvollständig)?$)")
+
+Melden = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class AufbauErgebnis:
+    beschrieben: int  # Dateien mit neuer Beschreibung vom Modell
+    aus_speicher: int  # Dateien, deren Beschreibung aus dem Antwort-Speicher kam
+    stufen: int  # geschriebene Stufen (Aufruf oder Speicher)
+    offen: int  # offene Dateien aller Spaces nach dem Schritt
+    abbruch: str | None
+    commit: str | None
+
+
+# ---------- Kleine Helfer ----------
+
+def _leise(melden: Melden | None) -> Melden:
+    """`melden`, das nie wirft (z. B. geschlossene Ausgabe)."""
+    def sicher(zeile: str) -> None:
+        try:
+            if melden is not None:
+                melden(zeile)
+        except Exception:  # noqa: BLE001 - eine Meldung darf den Schritt nicht umwerfen
+            pass
+
+    return sicher
+
+
+def _lauf_kennung(konfig: Konfig, jetzt: datetime) -> str:
+    """Kennung des Laufs wie `tick._Lauf.lauf`. Hat der Tick mit diesem `jetzt` seinen Stand schon gespeichert, gilt
+    dessen Nummer, sonst die naechste."""
+    stand = stand_laden(konfig)
+    nummer = 1 if stand is None else stand.lauf_nr + (stand.letzter_tick != jetzt.isoformat())
+    return f"{jetzt:%Y-%m-%dT%H:%M:%S}#{nummer}"
+
+
+def _tageszahlen(konfig: Konfig, agent: str, budget: Any, jetzt: datetime) -> tuple[int, int] | str:
+    """(Grenze, heute) des Agenten aus dem Budget-Waechter, sonst der Grund `budget:…`."""
+    if budget is None:
+        budget, grund = judge.budget_laden(konfig)
+        if budget is None:
+            return grund or "budget:modul_fehlt"
+    try:
+        for eintrag in budget.tagesstand(jetzt=jetzt)["agenten"]:
+            if eintrag.get("agent") == agent:
+                return int(eintrag["grenze"]), int(eintrag["heute"])
+    except Exception:  # noqa: BLE001 - ohne Zahlen kein Aufruf
+        return "budget:nicht_lesbar"
+    return "budget:unbekannter_agent"
+
+
+def _repo_der_datei(commits: Mapping[str, str], rel: str) -> str:
+    """Innerstes Repo (repo-relativ, "" = aussen), in dem die Datei liegt."""
+    return max((r for r in commits if r and rel.startswith(f"{r}/")), key=len, default="")
+
+
+def _stand_rel(kennung: str) -> str:
+    return speicher.stand_pfad(Path(), kennung).as_posix()
+
+
+def _bytes(pfad: Path) -> bytes | None:
+    try:
+        return pfad.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+# ---------- Stand-Hinweise ----------
+
+def seiten_hinweis(karten_hinweis: str) -> str:
+    """Hinweis der Karte ohne Commit-Kennung: sonst schriebe jeder Commit am Bezugszweig alle Seiten neu."""
+    return _COMMIT_IM_HINWEIS.sub("", karten_hinweis)
+
+
+def _repo_hinweise(e: AufbauEinstellung, hb: Hauptbaum) -> dict[str, str]:
+    """Repo mit mindestens einer gewaehlten Space-Wurzel -> Hinweis mit Commit-Kennung, z. B. `Hauptzweig 1a2b3c4`."""
+    return {karte._repo_von(hb, space): karte._als_bau(Graph(), {}, dataclasses.replace(e, spaces=(space,)), hb).hinweis
+            for space in e.spaces}
+
+
+def _bezug(e: AufbauEinstellung, repo: str, checkout: Path) -> str | None:
+    """Bezugszweig wie von `hauptzweig` (`origin/<name>`); None, wenn es keinen gibt oder git scheitert."""
+    zweig = zweig_fuer(e, repo)
+    if zweig is not None:
+        return f"origin/{zweig}"
+    try:
+        return hauptbaum.hauptzweig(checkout)
+    except messbaum.MessbaumFehler:
+        return None
+
+
+def _abweichung(konfig: Konfig, e: AufbauEinstellung, repo: str) -> int | None:
+    checkout = konfig.repo / repo
+    bezug = _bezug(e, repo, checkout)
+    return hauptbaum.abweichung(checkout, bezug) if bezug is not None else None
+
+
+# ---------- Aufrufe aus der Karte ----------
+
+class _Aufrufe:
+    """`ruft_auf` der Karte je Datei, ohne Aufrufe innerhalb einer Datei."""
+
+    def __init__(self, graph: Graph) -> None:
+        self.graph = graph
+        self.eingehend: Counter[str] = Counter()
+        self.symbol_zeilen: defaultdict[str, list[int]] = defaultdict(list)
+        self._ruft: defaultdict[str, defaultdict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        self._gerufen: defaultdict[str, defaultdict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        for k in graph.knoten.values():
+            zeile = k.attribute.get("zeile", "")
+            if k.typ == "symbol" and k.datei and zeile.isdecimal():
+                self.symbol_zeilen[k.datei].append(int(zeile))
+        for kante in graph.kanten.values():
+            von, nach = graph.knoten.get(kante.von), graph.knoten.get(kante.nach)
+            if (kante.art != "ruft_auf" or von is None or nach is None or not von.datei or not nach.datei
+                    or von.datei == nach.datei):
+                continue
+            self.eingehend[nach.datei] += 1
+            self._ruft[von.datei][nach.datei].add(nach.name.rsplit(".", 1)[-1])
+            self._gerufen[nach.datei][von.datei].add(von.name.rsplit(".", 1)[-1])
+
+    @staticmethod
+    def _zeilen(je_datei: Mapping[str, set[str]]) -> list[str]:
+        return [f"{datei} ({', '.join(sorted(je_datei[datei]))})" for datei in sorted(je_datei)][:MAX_LISTE]
+
+    def ruft(self, rel: str) -> list[str]:
+        """Aufgerufene Dateien mit den Namen der aufgerufenen Symbole."""
+        return self._zeilen(self._ruft.get(rel, {}))
+
+    def wird_gerufen(self, rel: str) -> list[str]:
+        """Aufrufende Dateien mit den Namen der aufrufenden Symbole."""
+        return self._zeilen(self._gerufen.get(rel, {}))
+
+    def kanten(self, stufe: baum.Stufe, bereich: Mapping[str, str]) -> list[str]:
+        """Aufrufe zwischen den Kindern einer Stufe, die haeufigsten zuerst; beim System die Ketten-Hops."""
+        namen = {kennung: baum._kind_name(stufe, kennung) for kennung, _ in stufe.kinder}
+        knoten = self.graph.knoten.values()
+        gruppe: dict[str, str | None]
+        if stufe.art == "system":
+            gruppe = {k.id: k.space for k in knoten if f"space:{k.space}" in namen}
+        elif stufe.art == "space":
+            space = stufe.kennung.removeprefix("space:")
+            gruppe = {k.id: bereich[k.datei] for k in knoten if k.space == space and k.datei in bereich
+                      and f"bereich:{space}/{bereich[k.datei]}" in namen}
+        else:
+            gruppe = {k.id: k.datei for k in knoten if k.datei in namen}
+        paare = diagramm._gezaehlt(self.graph, "hop" if stufe.art == "system" else "ruft_auf", gruppe)
+        return [f"{von} ruft {nach} ({n})"
+                for (von, nach), n in sorted(paare.items(), key=lambda p: (-p[1], p[0]))[:MAX_LISTE]]
+
+
+# ---------- Merker fuer den fruehen Ausstieg (lokal) ----------
+
+def _merker_pfad(konfig: Konfig) -> Path:
+    return lokaler_ordner(konfig) / f"aufbau-stand-{repo_schluessel(konfig.repo)}.json"
+
+
+def _merker_kopf(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> dict[str, object]:
+    """Wovon das Ergebnis eines Schritts abhaengt. Die Stand-Dateien gehoeren dazu, damit ein zurueckgesetzter oder von
+    Hand geaenderter Stand auffaellt."""
+    einstellungen = json.dumps([
+        [[s, konfig.spaces[s].wurzel] for s in e.spaces], sorted(e.zweige), sorted(e.endungen), list(e.ausschluss),
+        e.max_zeichen, e.modell, e.karte, sorted(konfig.ausschluss_namen), sorted(konfig.ausschluss_pfade),
+        konfig.rowboat_notizen, speicher.FASSUNG])
+    stand = hashlib.sha256()
+    for kennung in (*e.spaces, STUFEN):
+        daten = _bytes(speicher.stand_pfad(konfig.repo, kennung))
+        stand.update(b"-" if daten is None else hashlib.sha256(daten).digest())
+    return {"commits": {r: hb.commits[r] for r in karte._repos_von(hb, list(e.spaces))},
+            "einstellungen": hashlib.sha256(einstellungen.encode("ascii")).hexdigest(), "stand": stand.hexdigest()}
+
+
+def _ablage_heil(konfig: Konfig) -> bool:
+    notizen, ausgefallen, _ = seiten.laden(konfig)
+    return bool(notizen) and not ausgefallen
+
+
+def _nichts_zu_tun(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, fenster: bool) -> int | None:
+    """Zahl der wartenden Erstlauf-Dateien, wenn dieser Schritt nichts tun kann; sonst None."""
+    try:
+        merker = json.loads(_merker_pfad(konfig).read_text(encoding="utf-8"))
+        wartend = merker["wartend"]
+        passt = merker == {**_merker_kopf(konfig, e, hb), "arbeit_uebrig": False, "wartend": wartend}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not passt or not isinstance(wartend, int) or (wartend and fenster) or not _ablage_heil(konfig):
+        return None
+    return wartend
+
+
+# ---------- Der Schritt ----------
+
+class _Schritt:
+    def __init__(self, konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, *, jetzt: datetime,
+                 laufzeit: Callable[..., Any], budget: Any, zeit_um: Callable[[], bool], melden: Melden) -> None:
+        self.konfig, self.e, self.hb, self.jetzt = konfig, e, hb, jetzt
+        self.budget, self.zeit_um, self.melden = budget, zeit_um, melden
+        self._laufzeit = laufzeit
+        self.lauf = _lauf_kennung(konfig, jetzt)
+        self.fenster = im_fenster(e, jetzt)
+        self.hoechstens = e.je_lauf_fenster if self.fenster else e.je_lauf
+        self.aufrufe = 0
+        self.gesperrt = False  # das Budget erlaubt in diesem Schritt nichts mehr
+        self.beschrieben = self.aus_speicher = self.n_stufen = 0
+        self.abbruch: str | None = None
+        self.commit: str | None = None
+        self.alt: dict[str, bytes | None] = {}  # Stand-Datei (repo-relativ) -> Bytes vor dem Einlesen
+        self.dateien: dict[str, dict[str, Eintrag]] = {}
+        self.bereich: dict[str, str] = {}
+        self.einheit: dict[str, Einheit] = {}  # heutige Dateien, die beschrieben werden
+        self.war_fertig: set[str] = set()
+        self.stufen_stand = self._laden(STUFEN)
+
+    # ----- Zahlen und Grenzen -----
+
+    def offene(self) -> list[str]:
+        return [rel for stand in self.dateien.values() for rel, x in stand.items() if x.zustand == "offen"]
+
+    def ergebnis(self) -> AufbauErgebnis:
+        return AufbauErgebnis(self.beschrieben, self.aus_speicher, self.n_stufen, len(self.offene()), self.abbruch,
+                              self.commit)
+
+    def abbrechen(self, grund: str) -> None:
+        self.abbruch = self.abbruch or grund  # der erste Grund zaehlt
+
+    @functools.cached_property
+    def tageszahlen(self) -> tuple[int, int] | str:
+        return _tageszahlen(self.konfig, self.e.agent, self.budget, self.jetzt)
+
+    def darf_rufen(self, *, erstlauf: bool) -> bool:
+        """Erlauben Fenster, Zahl der Aufrufe und Budget jetzt einen Aufruf? Die Zeit prueft der Aufrufer danach."""
+        if self.gesperrt or self.aufrufe >= self.hoechstens or (erstlauf and not self.fenster):
+            return False
+        if isinstance(self.tageszahlen, str):
+            self.gesperrt = True
+            self.abbrechen(self.tageszahlen)
+            return False
+        grenze, heute = self.tageszahlen
+        return not erstlauf or grenze - (heute + self.aufrufe) > self.e.reserve
+
+    def zeit_vorbei(self) -> bool:
+        if self.zeit_um():
+            self.abbrechen("zeit")
+            return True
+        return False
+
+    def laufzeit(self, *args: Any, **kwargs: Any) -> Any:
+        """Der echte Modellbefehl, gezaehlt."""
+        self.aufrufe += 1
+        return self._laufzeit(*args, **kwargs)
+
+    def angenommen(self, grund: str) -> bool:
+        """False, wenn das Budget die Anfrage abgelehnt hat: Abbruch, aber kein Fehlversuch."""
+        if grund.startswith("budget:"):
+            self.gesperrt = True
+            self.abbrechen("budget")
+            return False
+        return True
+
+    # ----- Einlesen -----
+
+    def _laden(self, kennung: str) -> dict[str, Eintrag]:
+        self.alt[_stand_rel(kennung)] = _bytes(speicher.stand_pfad(self.konfig.repo, kennung))
+        return speicher.stand_laden(self.konfig.repo, kennung)
+
+    def abgleichen(self) -> None:
+        punkte: list[Pruefpunkt] = []
+        for space in self.e.spaces:
+            wurzel = self.hb.konfig.spaces[space].wurzel
+            stand = self.dateien[space] = self._laden(space)
+            bisher = set(stand)
+            heute = einheiten(self.hb.wurzel, space, wurzel, self.e, ausschluss_namen=self.konfig.ausschluss_namen,
+                              ausschluss_pfade=self.konfig.ausschluss_pfade)
+            abgleich = speicher.abgleichen(stand, heute, baum_leer=not heute)
+            self.war_fertig |= abgleich.war_fertig
+            self.einheit.update({x.rel: x for x in heute if x.ausnahme is None})
+            self.bereich.update(_bereiche(stand, heute, wurzel))
+            if abgleich.pruefpunkt is not None and bisher:
+                fehlend = len(bisher - {x.rel for x in heute})
+                punkte.append(Pruefpunkt(abgleich.pruefpunkt, f"Space {space}: {fehlend} von {len(bisher)} bisherigen "
+                                         "Dateien fehlen am Bezugszweig; nichts entfernt"))
+        if punkte:
+            pruefliste_ergaenzen(self.konfig, punkte, [], voll=False, lauf=self.lauf)
+
+    # ----- Dateien -----
+
+    def beschreiben(self, aufrufe: _Aufrufe) -> None:
+        bekannt = set(speicher.antwort_schluessel(self.konfig))
+        stand_von = {rel: stand for stand in self.dateien.values() for rel in stand}
+        # ein offener Eintrag ohne heutige Datei (Entfernen-Sperre) wird uebergangen
+        offen = [rel for rel in self.offene() if rel in self.einheit]
+        for rel in baum.ordnen(offen, self.war_fertig, aufrufe.eingehend):
+            einheit = self.einheit[rel]
+            merkmal = speicher.schluessel("datei", einheit.fingerabdruck or "")
+            if merkmal not in bekannt and not self.darf_rufen(erstlauf=rel not in self.war_fertig):
+                continue
+            if self.zeit_vorbei():
+                return
+            alt = stand_von[rel][rel]
+            kurz, grund, aus_speicher = self._datei(einheit, alt.kurz, aufrufe)
+            if not self.angenommen(grund):
+                continue
+            if kurz is None:
+                stand_von[rel][rel] = _gescheitert(alt, einheit.fingerabdruck, grund)
+                continue
+            bekannt.add(merkmal)
+            self.aus_speicher += aus_speicher
+            self.beschrieben += not aus_speicher
+            stand_von[rel][rel] = Eintrag("fertig", einheit.fingerabdruck, kurz, self.lauf,
+                                          self.hb.commits[_repo_der_datei(self.hb.commits, rel)])
+
+    def _datei(self, einheit: Einheit, kurz_alt: str | None, aufrufe: _Aufrufe) -> tuple[str | None, str, bool]:
+        try:
+            inhalt = (self.hb.wurzel / einheit.rel).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as fehler:
+            return None, f"fehler:{type(fehler).__name__}", False
+        return beschreiber.beschreiben(
+            einheit, inhalt, self.konfig, self.e, ruft=aufrufe.ruft(einheit.rel),
+            wird_gerufen=aufrufe.wird_gerufen(einheit.rel), symbol_zeilen=aufrufe.symbol_zeilen.get(einheit.rel, ()),
+            kurz_alt=kurz_alt, laufzeit=self.laufzeit, budget=self.budget, jetzt=self.jetzt)
+
+    # ----- Stufen -----
+
+    def stufen(self) -> list[baum.Stufe]:
+        return baum.stufen(self.dateien, self.bereich, self.stufen_stand)
+
+    def _stufentext(self, fingerabdruck: str | None) -> dict[str, str] | None:
+        """`{"kurz", "text"}` einer Stufe aus dem Antwort-Speicher."""
+        roh = speicher.antwort_holen(self.konfig, speicher.schluessel("stufe", fingerabdruck or ""))
+        return beschreiber.antwort_lesen(roh, {"kurz", "text"})[0] if roh is not None else None
+
+    def faellig(self, stufe: baum.Stufe) -> bool:
+        x = self.stufen_stand.get(stufe.kennung)
+        if x is None or x.fingerabdruck != stufe.fingerabdruck:
+            return True
+        return x.zustand != "zurueckgestellt" and (
+            x.zustand != "fertig" or self._stufentext(stufe.fingerabdruck) is None)
+
+    def stufen_schreiben(self, aufrufe: _Aufrufe) -> None:
+        for art in ("bereich", "space", "system"):
+            # je Ebene neu gerechnet: eine neue Kurzfassung darunter aendert den Fingerabdruck
+            for stufe in self.stufen():
+                if stufe.art != art or not self.faellig(stufe):
+                    continue
+                if self._stufentext(stufe.fingerabdruck) is None and not self.darf_rufen(erstlauf=False):
+                    continue
+                if self.zeit_vorbei():
+                    return
+                alt = self.stufen_stand.get(stufe.kennung) or Eintrag("offen")
+                antwort, grund, _ = baum.stufe_schreiben(
+                    stufe, aufrufe.kanten(stufe, self.bereich), self._alter_text(alt), self.konfig, self.e,
+                    laufzeit=self.laufzeit, budget=self.budget, jetzt=self.jetzt)
+                if not self.angenommen(grund):
+                    continue
+                if antwort is None:
+                    self.stufen_stand[stufe.kennung] = _gescheitert(alt, stufe.fingerabdruck, grund)
+                    continue
+                self.n_stufen += 1
+                self.stufen_stand[stufe.kennung] = Eintrag("fertig", stufe.fingerabdruck, antwort["kurz"], self.lauf)
+
+    def _alter_text(self, x: Eintrag) -> dict[str, str]:
+        """Letzte Fassung einer Stufe; nach einem Fehlversuch steht nur noch ihre Kurzfassung im Stand."""
+        return self._stufentext(x.fingerabdruck) or ({"kurz": x.kurz} if x.kurz else {})
+
+    # ----- Seiten -----
+
+    def seiten_ablegen(self, graph: Graph, karten_hinweis: str) -> None:
+        texte = {s.kennung: self._alter_text(self.stufen_stand[s.kennung]) for s in self.stufen()
+                 if s.kennung in self.stufen_stand}
+        notizen = seiten.bauen(
+            self.dateien, self.bereich, texte, graph, stand_hinweis=seiten_hinweis(karten_hinweis),
+            wurzeln={s: self.hb.konfig.spaces[s].wurzel for s in self.e.spaces}, ordner=self.konfig.rowboat_notizen)
+        hinweise = _repo_hinweise(self.e, self.hb)
+        zusatz = ", unvollständig" if karten_hinweis.endswith(", unvollständig") else ""
+        zustand = seiten.zustand_zeilen(self.dateien, {r: _abweichung(self.konfig, self.e, r) for r in hinweise})
+        zustand += [f"- Dokumentierter Stand {seiten._maskiert(r) or seiten.AUSSEN}: {hinweise[r]}{zusatz}"
+                    for r in sorted(hinweise)]
+        seiten.ablegen(self.konfig, notizen, zustand)
+
+    # ----- Commit -----
+
+    def committen(self) -> None:
+        """Die geaenderten Stand-Dateien schreiben und genau sie committen; bei jedem Fehler bleibt nichts liegen."""
+        grund = kopf_pruefen(self.konfig.repo, self.konfig.zweig)
+        if grund is not None:
+            self.melden(f"Aufbau: {grund} – Stand nicht geschrieben")
+            self.abbrechen("kopf")
+            return
+        fremd = umschreiben.fremde_aenderungen(self.konfig.repo, list(self.alt))
+        if fremd:
+            self.melden(f"Aufbau: nicht committete Änderung an {', '.join(fremd)} – Stand nicht geschrieben")
+            self.abbrechen("stand_fremd")
+            return
+        neu = {_stand_rel(k): speicher.stand_text(x) for k, x in ((STUFEN, self.stufen_stand), *self.dateien.items())}
+        # ein Checkout mit `core.autocrlf` hat CRLF, der committete Inhalt ist trotzdem derselbe
+        geaendert = {rel: text for rel, text in neu.items()
+                     if text.encode("utf-8") != (self.alt[rel] or b"").replace(b"\r\n", b"\n")}
+        if not geaendert:
+            return
+        geschrieben: dict[str, bytes] = {}
+        try:
+            for rel, text in geaendert.items():
+                umschreiben.schreiben(self.konfig.repo, rel, text, erwartet_alt=self.alt[rel] or b"")
+                geschrieben[rel] = text.encode("utf-8")
+            self.commit = umschreiben.committen(
+                self.konfig.repo, list(geaendert),
+                f"docs(selbstdoku): {self.beschrieben + self.aus_speicher} Dateien beschrieben, "
+                f"{len(self.offene())} offen",
+                erwartet={rel: hashlib.sha256(daten).hexdigest() for rel, daten in geschrieben.items()})
+        except BaseException as fehler:
+            self._zuruecksetzen(geschrieben)
+            if not isinstance(fehler, Exception):
+                raise
+            if isinstance(fehler, umschreiben.CommitUnbestaetigt) and fehler.dateien_ok:
+                self.commit = fehler.sha
+            self.melden(f"Aufbau: Commit gescheitert ({karte._grund(fehler)}) – Stand auf dem committeten Inhalt")
+            self.abbrechen("commit")
+
+    def _zuruecksetzen(self, geschrieben: Mapping[str, bytes]) -> None:
+        """Geschriebene Dateien auf ihren Inhalt in HEAD bringen (dort unbekannte loeschen). Was inzwischen jemand
+        anderes geaendert hat, bleibt."""
+        repo = self.konfig.repo
+        for rel, neu in geschrieben.items():
+            pfad = repo / rel
+            try:
+                if _bytes(pfad) not in (neu, None):
+                    self.melden(f"Aufbau: {rel} inzwischen fremd geändert – bleibt")
+                    continue
+                if umschreiben._git(repo, "checkout", "-q", "HEAD", "--", rel, pruefen=False).code == 0:
+                    continue
+                umschreiben._git(repo, "restore", "--staged", "--", rel, pruefen=False)
+                alt = self.alt[rel]
+                if alt is None:
+                    pfad.unlink(missing_ok=True)
+                else:
+                    pfad.write_bytes(alt)
+            except (OSError, umschreiben.GitFehler) as fehler:
+                self.melden(f"Aufbau: {rel} nicht zurückgesetzt ({type(fehler).__name__})")
+
+    # ----- Ablauf -----
+
+    def laufen(self) -> None:
+        self.abgleichen()
+        graph, hinweis = karte.karte(self.konfig, self.e, self.hb, melden=self.melden)
+        aufrufe = _Aufrufe(graph)
+        self.beschreiben(aufrufe)
+        if self.abbruch != "zeit":
+            self.stufen_schreiben(aufrufe)
+        self.seiten_ablegen(graph, hinweis)
+        self.committen()
+        self._merken()
+
+    def _merken(self) -> None:
+        offen = self.offene()
+        uebrig = (self.abbruch is not None or any(rel in self.war_fertig for rel in offen)
+                  or any(self.faellig(s) for s in self.stufen()))
+        _atomar(_merker_pfad(self.konfig), json.dumps(
+            {**_merker_kopf(self.konfig, self.e, self.hb), "arbeit_uebrig": uebrig, "wartend": len(offen)},
+            ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
+
+def _bereiche(stand: Mapping[str, Eintrag], heute: Sequence[Einheit], wurzel: str) -> dict[str, str]:
+    """Datei -> Bereich fuer alle heutigen Dateien und jeden Eintrag im Stand, der unter der Wurzel liegt."""
+    aus = {x.rel: x.bereich for x in heute}
+    for rel in stand.keys() - aus.keys():
+        try:
+            aus[rel] = bereich_von(rel, wurzel)
+        except ValueError:  # die Wurzel des Space wurde verlegt
+            pass
+    return aus
+
+
+def _gescheitert(alt: Eintrag, fingerabdruck: str | None, grund: str) -> Eintrag:
+    """Fehlversuch zaehlen; ein neuer Fingerabdruck beginnt von vorn. Der dritte stellt zurueck."""
+    versuche = (alt.fehlversuche if alt.fingerabdruck == fingerabdruck else 0) + 1
+    return dataclasses.replace(
+        alt, zustand="zurueckgestellt" if versuche >= MAX_FEHLVERSUCHE else "offen", fingerabdruck=fingerabdruck,
+        grund=grund, fehlversuche=versuche)
+
+
+def _offen_im_stand(konfig: Konfig, e: AufbauEinstellung) -> int:
+    return sum(x.zustand == "offen" for s in e.spaces for x in speicher.stand_laden(konfig.repo, s).values())
+
+
+def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = subprocess.run, budget: Any = None,
+            uhr: Callable[[], float] = time.monotonic, melden: Melden | None = None) -> AufbauErgebnis:
+    """Ein Aufbau-Schritt (siehe Moduldoku); wirft nie. `laufzeit` fuehrt nur den Modellbefehl aus, `budget` None laedt
+    den Budget-Waechter wie `judge.abo_aufruf`, `uhr` misst die Zeitgrenze."""
+    melden = _leise(melden)
+    lauf: _Schritt | None = None
+    try:
+        e = einstellung(konfig)
+        if not e.aktiv:
+            return AufbauErgebnis(0, 0, 0, 0, None, None)
+        start = uhr()
+        for space in e.spaces:
+            if space not in konfig.spaces:
+                melden(f"Aufbau: Space {space} ist nicht konfiguriert – übergangen")
+        e = dataclasses.replace(e, spaces=tuple(s for s in dict.fromkeys(e.spaces) if s in konfig.spaces))
+        if not e.spaces:
+            return AufbauErgebnis(0, 0, 0, 0, "kein_space", None)
+        try:
+            hb = hauptbaum.bereitstellen(konfig, jetzt=jetzt)
+        except (messbaum.MessbaumFehler, OSError) as fehler:
+            grund = fehler.grund if isinstance(fehler, messbaum.MessbaumFehler) else type(fehler).__name__
+            melden(f"Aufbau: Hauptbaum nicht bereit ({karte._grund(fehler)})")
+            return AufbauErgebnis(0, 0, 0, _offen_im_stand(konfig, e),
+                                  f"hauptbaum:{karte.schwaerzen(grund)[:MAX_GRUND]}", None)
+        wartend = _nichts_zu_tun(konfig, e, hb, im_fenster(e, jetzt))
+        if wartend is not None:
+            return AufbauErgebnis(0, 0, 0, wartend, None, None)
+        lauf = _Schritt(konfig, e, hb, jetzt=jetzt, laufzeit=laufzeit, budget=budget,
+                        zeit_um=lambda: uhr() - start >= ZEITGRENZE_S, melden=melden)
+        lauf.laufen()
+        erg = lauf.ergebnis()
+        melden(f"Aufbau: {erg.beschrieben} Datei(en) beschrieben, {erg.aus_speicher} aus dem Speicher, {erg.stufen} "
+               f"Stufe(n), {erg.offen} offen" + (f"; Abbruch: {erg.abbruch}" if erg.abbruch else ""))
+        return erg
+    except Exception as fehler:  # noqa: BLE001 - nichts wirft aus dem Aufbau-Schritt in den Tick
+        melden(f"Aufbau: {karte._grund(fehler)}")
+        bisher = lauf.ergebnis() if lauf is not None else AufbauErgebnis(0, 0, 0, 0, None, None)
+        return dataclasses.replace(bisher, abbruch=f"fehler:{type(fehler).__name__}")
+
+
+# ---------- Status (nur lesend) ----------
+
+def _vorhandener_baum(konfig: Konfig, e: AufbauEinstellung) -> Hauptbaum | None:
+    """Der Hauptbaum, wie ihn der letzte Schritt hinterlassen hat; None, wenn es noch keinen gibt."""
+    wurzel = hauptbaum._wurzel(konfig)
+    commits = messbaum._zustand_lesen(wurzel.with_name(f"{wurzel.name}.json")).get("commits")
+    if not (wurzel / ".git").is_file() or not isinstance(commits, dict) or not commits.get(""):
+        return None
+    zweige = dict(e.zweige)
+    quelle = {r: "zweig" if r in zweige else "hauptzweig" if _bezug(e, r, konfig.repo / r) else "head" for r in commits}
+    return Hauptbaum(dataclasses.replace(konfig, repo=wurzel), wurzel, {str(r): str(c) for r, c in commits.items()},
+                     quelle, False, tuple(sorted(zweige.items())))
+
+
+def _status_hinweis(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, repo: str, hinweis: str) -> str:
+    """Der Hinweis, mit Zusatz, wenn der Baum nicht auf dem hier bekannten Stand des Bezugszweigs steht."""
+    checkout = konfig.repo / repo
+    bezug = _bezug(e, repo, checkout)
+    try:
+        ziel = hauptbaum._commit(checkout, f"{hauptbaum.FERN}{bezug}" if bezug else "HEAD", 30)
+    except messbaum.MessbaumFehler:
+        ziel = None
+    return hinweis if ziel == hb.commits[repo] else f"{hinweis}, Messbaum steht woanders"
+
+
+def status(konfig: Konfig, e: AufbauEinstellung, *, jetzt: datetime, budget: Any = None) -> dict[str, object]:
+    """Zahlen je Space, Budget heute und Stand des Hauptbaums. Holt und schreibt nichts, ruft kein Modell und braucht
+    keine Sperre. Jeder Space aus `e.spaces` muss konfiguriert sein."""
+    hb = _vorhandener_baum(konfig, e)
+    zeilen: list[dict[str, object]] = []
+    for space in dict.fromkeys(e.spaces):
+        stand = speicher.stand_laden(konfig.repo, space)
+        if hb is not None:  # nur im Speicher: so saehe der Stand nach dem naechsten Abgleich aus
+            heute = einheiten(hb.wurzel, space, konfig.spaces[space].wurzel, e,
+                              ausschluss_namen=konfig.ausschluss_namen, ausschluss_pfade=konfig.ausschluss_pfade)
+            speicher.abgleichen(stand, heute, baum_leer=not heute)
+        zahl = Counter(x.zustand for x in stand.values())
+        zeilen.append({"space": space, "gesamt": len(stand),
+                       **{z: zahl[z] for z in ("fertig", "offen", "ausgenommen", "zurueckgestellt")},
+                       "abdeckung": seiten.abdeckung(stand.values())})
+    zahlen = _tageszahlen(konfig, e.agent, budget, jetzt)
+    return {
+        "spaces": zeilen,
+        "budget": None if isinstance(zahlen, str) else {"agent": e.agent, "grenze": zahlen[0], "heute": zahlen[1]},
+        "stand": {} if hb is None else {
+            repo: _status_hinweis(konfig, e, hb, repo, hinweis) for repo, hinweis in _repo_hinweise(e, hb).items()},
+        "aktiv": e.aktiv,
+    }

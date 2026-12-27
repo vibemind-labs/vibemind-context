@@ -430,9 +430,13 @@ def laden(konfig: Konfig) -> tuple[list[Notiz], list[str], list[str]]:
 
 
 def offen_fuer_rowboat(konfig: Konfig) -> bool:
-    """Liegt ein Inhalt bereit, der noch nicht uebergeben ist? Ohne lesbaren Zeiger: nein."""
+    """Liegt ein Inhalt bereit, der noch nicht uebergeben ist, oder fehlt die Systemseite im Notizordner (Aus- und wieder
+    Einschalten raeumt die Seiten weg)? Ohne lesbaren Zeiger: nein."""
     zeiger = _zeiger_lesen(zeiger_pfad(konfig))
-    return zeiger is not None and zeiger.inhalt != zeiger.uebergeben
+    if zeiger is None:
+        return False
+    systemseite = konfig.rowboat_wissen / konfig.rowboat_notizen / SYSTEM_REL
+    return zeiger.inhalt != zeiger.uebergeben or (bool(zeiger.seiten) and not systemseite.is_file())
 
 
 def geschrieben_merken(konfig: Konfig) -> None:
