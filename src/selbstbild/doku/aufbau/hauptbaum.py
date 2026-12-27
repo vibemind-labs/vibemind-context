@@ -20,7 +20,7 @@ genannten; jedes andere Repo steht im Baum am Hauptzweig, wie sein Checkout ihn 
 hoechstens `HOLEN_GESAMT_S` lang; was uebrig bleibt, behaelt seinen letzten bekannten Stand und kommt beim naechsten Mal
 zuerst.
 
-Der echte Checkout wird nur gelesen und geholt (`git fetch origin <zweig> --no-tags`, je Zweig hoechstens alle 30
+Der echte Checkout wird nur gelesen und geholt (`git fetch origin <refspec> --no-tags`, je Zweig hoechstens alle 30
 Minuten): kein Auschecken, kein Bewegen eines Zweigs, kein Schreiben in den Arbeitsbaum. Welche Submodule es gibt,
 bestimmt wie beim Messbaum der `HEAD` der echten Checkouts.
 """
@@ -121,11 +121,13 @@ def _faellig(zuletzt: str | None, jetzt: datetime) -> bool:
 
 
 def _hol_argumente(name: str, *, eingestellt: bool) -> tuple[str, ...]:
-    """Argumente nach `fetch origin`. Ein eingestellter Zweig steht als voller Refspec da: so ist er nie eine Option,
-    und sein Stand landet auch dann unter `origin/`, wenn der Checkout nur einzelne Zweige verfolgt. `--force`, weil
-    Arbeitszweige umgeschrieben werden; sonst bliebe still der alte Stand (betrifft nur `refs/remotes/`)."""
+    """Argumente nach `fetch origin`. Der Zweig steht immer als voller Refspec da: so ist sein Name nie eine Option
+    (auch der Name des Hauptzweigs kommt von der Gegenstelle), und sein Stand landet auch dann unter `origin/`, wenn
+    der Checkout nur einzelne Zweige verfolgt. Der Hauptzweig wird wie in einem gewoehnlichen Klon geholt (`+`); ein
+    eingestellter Zweig mit `--force`, weil Arbeitszweige umgeschrieben werden; sonst bliebe still der alte Stand
+    (beides betrifft nur `refs/remotes/`)."""
     if not eingestellt:
-        return name, "--no-tags"
+        return f"+refs/heads/{name}:{FERN}origin/{name}", "--no-tags"
     return f"refs/heads/{name}:{FERN}origin/{name}", "--no-tags", "--force"
 
 
