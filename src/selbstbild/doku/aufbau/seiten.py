@@ -71,7 +71,8 @@ def _einzeilig(text: str) -> str:
 
 
 def _maskiert(text: str) -> str:
-    """Text fuer Tabellenzelle, Liste oder Ueberschrift: kein Zeichen beendet die Zelle, einen Link oder den Block."""
+    """Text fuer Absatz, Tabellenzelle, Liste oder Ueberschrift: kein Zeichen beendet die Zelle oder den Block oder wird
+    Link, Bild oder HTML."""
     return _einzeilig(text).translate(_MASKEN)
 
 
@@ -178,8 +179,7 @@ class _Bauer:
         return ALLE_AUSGENOMMEN if zustaende == {"ausgenommen"} else FOLGT
 
     def absatz(self, kennung: str, eintraege: Iterable[Eintrag]) -> str:
-        text = _einzeilig(self.stufentext(kennung, "text", eintraege))
-        return text.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+        return _maskiert(self.stufentext(kennung, "text", eintraege))
 
     def seite(self, pfad: str, titel: str, zurueck: str, absatz: str | None, block: Sequence[str]) -> None:
         inhalt = "\n".join([

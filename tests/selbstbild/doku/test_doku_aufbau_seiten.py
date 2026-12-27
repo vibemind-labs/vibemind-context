@@ -122,6 +122,18 @@ def test_modelltext_kann_keinen_marker_setzen():
     assert text.count("<!--") == text.count("-->") == 2
 
 
+def test_modelltext_kommt_ueberall_als_einfacher_text_an():
+    """Bild, Link, Wiki-Link und HTML in jedem Modelltext: Absatz und Kurzfassung der Stufen, Satz der Datei."""
+    boese = "![b](https://example.org/x.png) [l](https://example.org) [[Notiz]] <img src=x> list[str]"
+    maskiert = seiten._maskiert(boese)
+    assert not re.search(r"[\[\]<>]", maskiert)
+    s = _ein_bereich({"a.py": _fertig(boese)}, texte={k: {"kurz": boese, "text": boese} for k in TEXTE})
+    for rel, anzahl in (("Aufbau/VibeMind.md", 2), ("Aufbau/sales-claw.md", 2), ("Aufbau/sales-claw/claw.md", 2)):
+        assert s[rel].count(maskiert) == anzahl, rel
+        for teil in ("![", "](", "[[Notiz", "<img"):
+            assert teil not in s[rel], (rel, teil)
+
+
 def test_tabelle_maskiert_zellen():
     boese = f"a|b`[x]{END}.py"
     text = _ein_bereich({boese: _fertig("Liest | und `c`\n[[Link]] <b>")})["Aufbau/sales-claw/claw.md"]

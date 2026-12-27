@@ -26,8 +26,8 @@ from .einstellung import AufbauEinstellung
 from .speicher import antwort_holen, antwort_merken, schluessel
 
 __all__ = [
-    "ADRESSEN_REGEL", "DATEN_HINWEIS", "KURZ_MAX", "UMBRUCH", "antwort_lesen", "antwort_pruefen", "ausgabe_sauber",
-    "beschreiben", "eingabe", "hat_verbotene_zeichen", "kurz_pruefen", "prompt_datei",
+    "ADRESSEN_REGEL", "DATEN_HINWEIS", "KURZ_MAX", "MARKUP_REGEL", "UMBRUCH", "antwort_lesen", "antwort_pruefen",
+    "ausgabe_sauber", "beschreiben", "eingabe", "hat_markup", "hat_verbotene_zeichen", "kurz_pruefen", "prompt_datei",
 ]
 
 KURZ_MAX = 200
@@ -36,6 +36,7 @@ SYMBOL_FOLGEZEILEN = 2
 AUSLASSUNG = "…"
 _ZAUN = "```"
 UMBRUCH = re.compile("[\n\r\x85\u2028\u2029]")
+_MARKUP = ("](", "[[", "<")  # Link, Bild, Wiki-Link, HTML; `list[str]` ist erlaubt, `Dict<K, V>` nicht
 _VERBOTENE_KATEGORIEN = frozenset({"Cc", "Cf", "Cs"})  # Steuer-, unsichtbare Formatzeichen, einzelne Surrogate
 
 # Prompt-Zeilen, die auch fuer die Stufen gelten (`baum`)
@@ -47,6 +48,9 @@ DATEN_HINWEIS = (
 ADRESSEN_REGEL = (
     "- Nenne keine Adressen (IP, E-Mail), keine Rechnernamen (auch nichts, was auf .local, .lan, .internal oder",
     "  .ts.net endet) und keine Schlüssel.",
+)
+MARKUP_REGEL = (
+    "- Einfacher Text: keine Links, kein HTML und kein Zeichen <, auch nicht in Typnamen.",
 )
 
 _OKTETT = r"(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})"
@@ -117,6 +121,7 @@ def prompt_datei(
         f"- Genau ein Satz auf Deutsch, höchstens {KURZ_MAX} Zeichen, eine Zeile.",
         "- Sag, was die Datei tut, für jemanden, der den Code nicht kennt; erfinde nichts dazu.",
         "- Nenne andere Dateien nur mit Namen, wenn es ohne sie nicht verständlich ist.",
+        *MARKUP_REGEL,
         *ADRESSEN_REGEL,
         *regel_bisher,
         "- Antworte NUR mit diesem JSON-Objekt und nichts sonst, ohne Text davor oder danach:",
@@ -151,8 +156,14 @@ def hat_verbotene_zeichen(text: str) -> bool:
     return any(unicodedata.category(z) in _VERBOTENE_KATEGORIEN for z in text)
 
 
+def hat_markup(text: str) -> bool:
+    """Koennte der Text auf einer Seite ein Link, ein Bild oder HTML werden? Text aus einer Code-Datei soll das ueber das
+    Modell nicht erreichen (die Seiten maskieren zusaetzlich)."""
+    return any(teil in text for teil in _MARKUP)
+
+
 def kurz_pruefen(roh: str) -> tuple[str | None, str | None]:
-    """Ein Wert des Feldes `kurz`: `(kurz, None)` oder `(None, "ungueltig:leer|laenge|zeilen|zeichen")`."""
+    """Ein Wert des Feldes `kurz`: `(kurz, None)` oder `(None, "ungueltig:leer|laenge|zeilen|zeichen|markup")`."""
     kurz = roh.strip()
     if not kurz:
         return None, "ungueltig:leer"
@@ -162,11 +173,13 @@ def kurz_pruefen(roh: str) -> tuple[str | None, str | None]:
         return None, "ungueltig:zeilen"
     if hat_verbotene_zeichen(kurz):
         return None, "ungueltig:zeichen"
+    if hat_markup(kurz):
+        return None, "ungueltig:markup"
     return kurz, None
 
 
 def antwort_pruefen(roh: str) -> tuple[str | None, str | None]:
-    """`(kurz, None)` oder `(None, "ungueltig:kein_json|form|leer|laenge|zeilen|zeichen")`."""
+    """`(kurz, None)` oder `(None, "ungueltig:kein_json|form|leer|laenge|zeilen|zeichen|markup")`."""
     daten, grund = antwort_lesen(roh, {"kurz"})
     return (None, grund) if daten is None else kurz_pruefen(daten["kurz"])
 

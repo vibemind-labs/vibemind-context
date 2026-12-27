@@ -24,9 +24,11 @@ from .beschreiber import (
     ADRESSEN_REGEL,
     DATEN_HINWEIS,
     KURZ_MAX,
+    MARKUP_REGEL,
     UMBRUCH,
     antwort_lesen,
     ausgabe_sauber,
+    hat_markup,
     hat_verbotene_zeichen,
     kurz_pruefen,
 )
@@ -148,6 +150,7 @@ def prompt_stufe(stufe: Stufe, kanten: Sequence[str], alt: Mapping[str, str] | N
         "  Überschriften und Code.",
         "- Sag, was der Teil leistet und wie seine Bestandteile zusammenwirken, für jemanden, der den Code nicht",
         "  kennt; erfinde nichts dazu.",
+        *MARKUP_REGEL,
         *ADRESSEN_REGEL,
         *regel_bisher,
         "- Antworte NUR mit diesem JSON-Objekt und nichts sonst, ohne Text davor oder danach:",
@@ -170,12 +173,14 @@ def _text_pruefen(roh: str) -> tuple[str | None, str | None]:
         return None, "ungueltig:text_form"
     if any(hat_verbotene_zeichen(z) for z in zeilen):  # die Zeilen selbst: `strip` hat Tabs am Rand schon entfernt
         return None, "ungueltig:zeichen"
+    if hat_markup(text):
+        return None, "ungueltig:text_markup"
     return text, None
 
 
 def stufe_pruefen(roh: str) -> tuple[dict[str, str] | None, str | None]:
     """`({"kurz", "text"}, None)` oder `(None, grund)`: die Gruende von `beschreiber.antwort_pruefen` und
-    `ungueltig:text_leer|text_laenge|text_form`."""
+    `ungueltig:text_leer|text_laenge|text_form|text_markup`."""
     daten, grund = antwort_lesen(roh, _FELDER)
     if daten is None:
         return None, grund

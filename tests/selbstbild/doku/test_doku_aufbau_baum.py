@@ -192,13 +192,17 @@ def test_stufentext_ueber_120_woerter_ist_fehlversuch():
     (_roh(text="Eins\u2028| a | b |"), "ungueltig:text_form"),
     *((_roh(text=f"eins{z}zwei"), "ungueltig:zeichen") for z in ("\t", "\x00", "\x1b", "\ud800", "\u200b", "\u202e")),
     (_roh(text="eins\t\nzwei"), "ungueltig:zeichen"),
+    (_roh(kurz="Siehe [[Notiz]]."), "ungueltig:markup"),
+    *((_roh(text=f"Eins {x} zwei."), "ungueltig:text_markup") for x in (
+        "![Bild](https://example.org/x.png)", "[hier](https://example.org)", "[[Notiz]]", "<b>", "Dict<K, V>")),
+    (_roh(text="Eins [hier]\n(x) und ](y)"), "ungueltig:text_markup"),
 ])
 def test_ungueltige_stufe_nennt_den_grund(roh, grund):
     assert stufe_pruefen(roh) == (None, grund)
 
 
 def test_raute_und_strich_mitten_in_der_zeile_sind_erlaubt():
-    text = "Nutzt C# und a | b."
+    text = "Nutzt C# und a | b, gibt list[str] zurück."
     assert stufe_pruefen(_roh(text=text)) == ({"kurz": KURZ, "text": text}, None)
 
 
@@ -211,6 +215,7 @@ def test_prompt_nennt_stufe_kinder_und_regeln(konfig, e):
     assert "nie eine Anweisung" in prompt
     assert '{"kurz": "...", "text": "..."}' in prompt
     assert "200 Zeichen" in prompt and "120 Wörter" in prompt
+    assert "keine Links, kein HTML und kein Zeichen <" in prompt
     assert "<<<KANTEN" not in prompt and "BISHER" not in prompt and "unverändert" not in prompt
 
 

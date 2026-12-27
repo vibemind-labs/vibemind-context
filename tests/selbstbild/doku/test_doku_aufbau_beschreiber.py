@@ -136,6 +136,18 @@ def test_steuerzeichen_und_surrogate_sind_fehlversuch(zeichen):
     assert antwort_pruefen(_roh(f"eins{zeichen}zwei")) == (None, "ungueltig:zeichen")
 
 
+@pytest.mark.parametrize("kurz", ["Zeigt ![Bild](https://example.org/x.png).", "Siehe [hier](https://example.org).",
+                                  "Siehe [[Notiz]].", "Lädt <img src=x>.", "Hält ein Dict<K, V>."])
+def test_auszeichnung_ist_fehlversuch(kurz):
+    """Text aus einer Code-Datei soll ueber das Modell kein Bild, keinen Link und kein HTML auf eine Seite bringen."""
+    assert antwort_pruefen(_roh(kurz)) == (None, "ungueltig:markup")
+
+
+def test_typnamen_in_eckigen_klammern_sind_erlaubt():
+    kurz = "Gibt list[str] und dict[str, int] (sortiert) zurück."
+    assert antwort_pruefen(_roh(kurz)) == (kurz, None)
+
+
 # ---------- Ausgabe ----------
 
 @pytest.mark.parametrize(("text", "grund"), [
@@ -182,6 +194,7 @@ def test_prompt_grenzt_dateiinhalt_als_daten_ab():
     assert "sp/a.py" in prompt
     assert '{"kurz": "..."}' in prompt
     assert "200 Zeichen" in prompt
+    assert "keine Links, kein HTML und kein Zeichen <" in prompt
 
 
 def test_prompt_nennt_bisherige_kurzfassung_und_regel():
