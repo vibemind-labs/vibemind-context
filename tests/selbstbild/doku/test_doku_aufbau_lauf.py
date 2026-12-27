@@ -664,6 +664,40 @@ def test_dateien_bei_vollem_speicher_ein_kauf_je_pause(welt, monkeypatch):
     assert welt.modell.dateien == ["sub/kern/dienst.py", "sub/kern/klient.py"]  # der Stand behaelt das Gekaufte
 
 
+@pytest.mark.parametrize("voll", [True, False])
+def test_gleicher_inhalt_wird_je_schritt_einmal_gekauft(welt, monkeypatch, voll):
+    """Der Speicher-Schluessel haengt nur am Inhalt: der Satz gilt fuer alle drei, auch wenn das Merken scheitert."""
+    for name in DATEIEN:
+        _commit(welt.gegenstelle, name, "def gleich():\n    return 1\n")
+    if voll:
+        _merken_scheitert(monkeypatch)
+    erg = welt.schritt()
+    assert len(welt.modell.dateien) == 1
+    assert (erg.beschrieben, erg.aus_speicher, erg.offen) == (1, 2, 0)
+    assert [(x.zustand, x.kurz) for x in welt.stand().values()] == [("fertig", "Tut etwas.")] * 3
+    assert erg.abbruch == ("speicher" if voll else None)
+
+
+def test_abgelehnte_antwort_wird_im_schritt_nicht_fuer_gleichen_inhalt_neu_gekauft(welt):
+    for name in DATEIEN:
+        _commit(welt.gegenstelle, name, "def gleich():\n    return 1\n")
+    welt.modell.antwort = "kein JSON"
+    erg = welt.schritt()
+    assert len(welt.modell.dateien) == 1 and sum(erg.abgelehnt.values()) == 1 and erg.offen == 3
+
+
+def test_verschwundene_antwort_umgeht_die_sperre_nicht(welt, monkeypatch):
+    """Der Schluessel ist bekannt, die Zeile aber weg: der Kauf geht wie jeder andere durch `darf_rufen`."""
+    gefragt: list[bool] = []
+    monkeypatch.setattr(lauf._Schritt, "darf_rufen", lambda self, *, erstlauf: gefragt.append(erstlauf) or False)
+    welt.schritt()
+    bekannt = frozenset(speicher.schluessel("datei", x.fingerabdruck) for x in welt.stand().values())
+    monkeypatch.setattr(speicher, "antwort_schluessel", lambda _konfig: bekannt)
+    gefragt.clear()
+    welt.schritt()
+    assert len(bekannt) == 3 and len(gefragt) >= 3 and welt.modell.prompts == []
+
+
 def test_schreibgeschuetzter_speicher_kein_aufruf(welt):
     """Vor dem ersten Aufruf bemerkt: nichts gekauft, kein Commit, keine Pause; danach geht es sofort weiter."""
     anzahl, kopf = _nur_dateien(welt), _sha(welt.aussen)

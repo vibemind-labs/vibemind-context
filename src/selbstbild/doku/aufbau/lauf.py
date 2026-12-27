@@ -359,7 +359,9 @@ class _Schritt:
         self.speicher_geprueft = False  # vor dem ersten Aufruf
         self.speicher_defekt = False  # nicht schreibbar oder nicht lesbar
         self.speicher_unlesbar = False  # ohne die gemerkten Absaetze keine neuen Seiten
-        self.bekannt: set[str] = set()  # Schluessel im Antwort-Speicher
+        self.bekannt: set[str] = set()  # Schluessel im Antwort-Speicher, beim Beginn des Schritts
+        self.gefragte_inhalte: set[str] = set()  # Schluessel, fuer die dieser Schritt eine Antwort gekauft hat
+        self._saetze: dict[str, str] = {}  # gekaufte Saetze je Schluessel, auch wenn das Merken gescheitert ist
         self.stoerungen = Stoerungen(konfig, jetzt=jetzt, melden=melden)
         self.uebergangen: set[str] = set()  # Dateien und Stufen, die nach Stoerungen ruhen
         self.gefragte_stufen: set[str] = set()  # in diesem Schritt: kein zweiter Aufruf
@@ -500,6 +502,15 @@ class _Schritt:
 
     # ----- Dateien -----
 
+    def _satz(self, merkmal: str) -> str | None:
+        """Satz einer Datei, in diesem Schritt gekauft oder aus dem Antwort-Speicher."""
+        if merkmal not in self._saetze and merkmal in self.bekannt:
+            try:
+                return speicher.antwort_holen(self.konfig, merkmal)
+            except OSError as fehler:
+                self.speicher_aus(f"Antwort-Speicher nicht lesbar ({type(fehler).__name__})", unlesbar=True)
+        return self._saetze.get(merkmal)
+
     def beschreiben(self, aufrufe: _Aufrufe, *, gestoerte: bool) -> None:
         """Offene Dateien beschreiben: entweder die gesunden oder die mit einer Stoerung im letzten Versuch."""
         stand_von = {rel: stand for stand in self.dateien.values() for rel in stand}
@@ -509,8 +520,9 @@ class _Schritt:
         for rel in baum.ordnen(offen, self.geaendert, aufrufe.eingehend):
             einheit = self.einheit[rel]
             merkmal = speicher.schluessel("datei", einheit.fingerabdruck or "")
-            if merkmal not in self.bekannt and (self.ruht(rel, einheit.fingerabdruck)
-                                                or not self.darf_rufen(erstlauf=rel not in self.geaendert)):
+            satz = self._satz(merkmal)
+            if satz is None and (merkmal in self.gefragte_inhalte or self.ruht(rel, einheit.fingerabdruck)
+                                 or not self.darf_rufen(erstlauf=rel not in self.geaendert)):
                 continue
             if self.zeit_vorbei():
                 return
@@ -521,16 +533,18 @@ class _Schritt:
                 self.unlesbar = True
                 self.melden(f"Aufbau: {rel} nicht lesbar ({type(fehler).__name__})")
                 continue
-            kurz, grund, aus_speicher = beschreiber.beschreiben(
+            kurz, grund, aus_speicher = (satz, "ok", True) if satz is not None else beschreiber.beschreiben(
                 einheit, inhalt, self.konfig, self.e, ruft=aufrufe.ruft(rel), wird_gerufen=aufrufe.wird_gerufen(rel),
                 symbol_zeilen=aufrufe.symbol_zeilen.get(rel, ()), kurz_alt=alt.kurz, laufzeit=self.laufzeit,
                 budget=self.budget, jetzt=self.jetzt, nicht_gemerkt=self.nicht_gemerkt)
+            if not aus_speicher:
+                self.gefragte_inhalte.add(merkmal)
             if not self.angenommen(rel, einheit.fingerabdruck, grund, aus_speicher):
                 continue
             if kurz is None:
                 stand_von[rel][rel] = _gescheitert(alt, einheit.fingerabdruck, grund)
                 continue
-            self.bekannt.add(merkmal)
+            self._saetze[merkmal] = kurz
             self.aus_speicher += aus_speicher
             self.beschrieben += not aus_speicher
             stand_von[rel][rel] = Eintrag("fertig", einheit.fingerabdruck, kurz, self.lauf,
