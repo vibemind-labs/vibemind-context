@@ -166,10 +166,11 @@ def _nrs(nrs: Sequence[str]) -> str:
 def seite_zustand(graph: Graph, analyse_zusammenfassung: Mapping[str, Any] | None,
                   pruefliste: Mapping[str, Sequence[Mapping[str, object]]] | Sequence[Mapping[str, object]],
                   *, ordner: str = "Doku", index_name: str = INDEX_NAME,
-                  pruefliste_name: str = PRUEFLISTE_NAME) -> str:
+                  pruefliste_name: str = PRUEFLISTE_NAME, aufbau: Sequence[str] = ()) -> str:
     """Markdown der Seite `Zustand`. `pruefliste`: das Ergebnis von `pruefliste_laden` (Schluessel `offen`) oder
     direkt die Liste offener Punkte. `analyse_zusammenfassung`: siehe `analyse_zusammenfassung_lesen`; None laesst
-    den Analyse-Abschnitt weg."""
+    den Analyse-Abschnitt weg. `aufbau`: Zeilen des Abschnitts „Aufbau-Abdeckung“ (`aufbau.seiten.zustand_zeilen`);
+    ohne Zeilen fehlt der Abschnitt."""
     offen = pruefliste.get("offen", []) if isinstance(pruefliste, Mapping) else pruefliste
     befund, zahlen = _ketten_befund(graph)
     arten = Counter(str(p.get("art") or "unbekannt") for p in offen)
@@ -211,12 +212,15 @@ def seite_zustand(graph: Graph, analyse_zusammenfassung: Mapping[str, Any] | Non
             z += [f"{i}. `{s.get('datei')}` ({float(s.get('wert', 0.0)):.4f})" for i, s in enumerate(spots, 1)]
         else:
             z.append("Keine Hotspots in der Analyse.")
+    if aufbau:
+        z += ["", "## Aufbau-Abdeckung", "", *aufbau]
     grundlage = _digest({"ketten": befund, "zahlen": zahlen, "arten": dict(sorted(arten.items())),
                          "analyse": None if analyse_zusammenfassung is None else {
                              "commit": str(analyse_zusammenfassung.get("commit") or ""),
                              "tot": dict(sorted((analyse_zusammenfassung.get("tot") or {}).items())),
                              "hotspots": [[s.get("datei"), s.get("wert")] for s in
-                                          list(analyse_zusammenfassung.get("hotspots_top") or [])[:TOP_HOTSPOTS]]}})
+                                          list(analyse_zusammenfassung.get("hotspots_top") or [])[:TOP_HOTSPOTS]]},
+                         **({"aufbau": list(aufbau)} if aufbau else {})})
     return _kopf(grundlage) + "\n".join(z) + "\n"
 
 
@@ -265,13 +269,13 @@ class Seite:
 
 def seiten(graph: Graph, wurzel: Path, pruefliste: Mapping[str, Sequence[Mapping[str, object]]],
            stand_unter: Path | None = None, *, ordner: str = "Doku", fehler: list[Pruefpunkt] | None = None,
-           ausgefallen: list[str] | None = None) -> list[Seite]:
+           ausgefallen: list[str] | None = None, aufbau: Sequence[str] = ()) -> list[Seite]:
     """Beide Seiten fuer `notizen_schreiben(zusatz=...)`; jede in ihrem eigenen Schutz: Eine Seite, die nicht
     gebaut werden kann, faellt weg (Pfad in `ausgefallen`, Pruefpunkt `seite_fehler` mit nur dem Ausnahme-Typ in
     `fehler`); die andere Seite und alle Notizen werden trotzdem geschrieben.
 
     Stand-Ordner der Analyse: der des Skills (`stand_unter` oder `vermessen.stand_finden`); fehlt er, entfaellt
-    der Analyse-Abschnitt."""
+    der Analyse-Abschnitt. `aufbau`: siehe `seite_zustand`."""
     fehler = fehler if fehler is not None else []
     ausgefallen = ausgefallen if ausgefallen is not None else []
     ergebnis: list[Seite] = []
@@ -308,7 +312,7 @@ def seiten(graph: Graph, wurzel: Path, pruefliste: Mapping[str, Sequence[Mapping
             stand = None
         analyse = analyse_zusammenfassung_lesen(stand)
         return Seite(ZUSTAND_REL, lambda i, p: seite_zustand(graph, analyse, pruefliste, ordner=ordner, index_name=i,
-                                                              pruefliste_name=p))
+                                                              pruefliste_name=p, aufbau=aufbau))
 
     versuchen(MITBAUEN_REL, mitbauen)
     versuchen(ZUSTAND_REL, zustand)

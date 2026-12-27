@@ -103,6 +103,8 @@ from . import neue_spaces as neue_spaces_mod
 from . import aussagen as au
 from . import waechter
 from .anker import Beleg
+from .aufbau import seiten as aufbau_seiten
+from .aufbau.einstellung import einstellung as aufbau_einstellung
 from .belegspeicher import aussage_entfernen, aussage_speichern, beleg_dateien, gespeicherte_belege, knoten_id
 from .extraktoren import ereignisse as ereignisse_ex
 from .extraktoren import sql as sql_ex
@@ -665,8 +667,46 @@ class _Lauf:
             return False
         if u == "keine_aenderung":
             index = self.konfig.rowboat_wissen / self.konfig.rowboat_notizen / f"{rowboat.INDEX_NAME}.md"
-            return self.rowboat_geaendert or not index.is_file()
+            return self.rowboat_geaendert or not index.is_file() or self._aufbau_offen()
         return True
+
+    # ----- Aufbau-Seiten (Selbstdoku Stufe 1) -----
+
+    def _aufbau_offen(self) -> bool:
+        """Liegen neue Aufbau-Seiten fuer Rowboat bereit? Wirft nie; ohne den Aufbau-Schritt immer False."""
+        if not aufbau_einstellung(self.konfig).aktiv:
+            return False
+        try:
+            return aufbau_seiten.offen_fuer_rowboat(self.konfig)
+        except Exception as fehler:  # noqa: BLE001
+            self.melden(f"Aufbau-Seiten: Ablage nicht geprüft ({type(fehler).__name__})")
+            return False
+
+    def _aufbau_laden(self, punkte: list[Pruefpunkt]) -> tuple[list[rowboat.Notiz], list[str], list[str]]:
+        """(Seiten, ausgefallene Pfade, Zustandszeilen) der Ablage. Eine kaputte Ablage oder ein Fehler wird gemeldet und
+        zum Pruefpunkt `seite_fehler`; die vorhandenen Seiten bleiben dann stehen. Scheitert sogar `bekannte_pfade`, faellt
+        dieser Notizen-Lauf aus: Ohne die Pfade raeumte der Schreiber die Seiten weg."""
+        try:
+            notizen, ausgefallen, zustand = aufbau_seiten.laden(self.konfig)
+            grund = "Ablage nicht lesbar" if ausgefallen else None
+        except Exception as fehler:  # noqa: BLE001 - nur der Typ, nie der Text
+            notizen, ausgefallen, zustand = [], aufbau_seiten.bekannte_pfade(self.konfig), []
+            grund = type(fehler).__name__
+        if grund is not None:
+            ort = f"{self.konfig.rowboat_notizen}/{aufbau_seiten.AUFBAU}/"
+            self.melden(f"Aufbau-Seiten: {grund} – {len(ausgefallen)} vorhandene Seite(n) bleiben stehen")
+            punkte.append(Pruefpunkt("seite_fehler", f"Aufbau-Seiten unter {ort} konnten nicht geladen werden ({grund}); "
+                                     "vorhandene Fassungen bleiben stehen", ort))
+        return notizen, ausgefallen, zustand
+
+    def _aufbau_merken(self) -> None:
+        """Die geladenen Seiten als uebergeben vermerken. `notizen_schreiben` wirft nicht, wenn es gar nichts schreiben
+        durfte (Ordner umgeleitet, Manifest unlesbar); dann bleibt der Inhalt offen."""
+        try:
+            if self._seiten_schreiber() is not None:
+                aufbau_seiten.geschrieben_merken(self.konfig)
+        except Exception as fehler:  # noqa: BLE001 - ohne Vermerk schreibt der naechste Lauf hoechstens noch einmal
+            self.melden(f"Aufbau-Seiten: Übergabe nicht vermerkt ({type(fehler).__name__})")
 
     def _letzte_laeufe(self) -> list[str]:
         """Lauf-Kennung des letzten gespeicherten Laufs (aus Zeit + Nummer des Stands) -- fuer die Uebernahme."""
@@ -706,7 +746,10 @@ class _Lauf:
         bzw. zu schreibende Dateien, Pruefpunkte: `notiz_von_hand`, `seite_fehler`, ...).
 
         `erzaehlt` (Task 9, Ruling T9-a): die erzaehlten Seiten dieses Laufs; dann gehoert `Spaces/` ihnen (die alte
-        Space-Notiz entsteht nicht mehr), noch nicht erzaehlte bleiben stehen (`zusatz_ausgefallen`)."""
+        Space-Notiz entsteht nicht mehr), noch nicht erzaehlte bleiben stehen (`zusatz_ausgefallen`).
+
+        Ist der Aufbau-Schritt aktiv, kommen seine abgelegten Seiten dazu; nach einem echten Schreiben gelten sie als
+        uebergeben."""
         konfig = self.konfig
         ledger, commits, bekannt = self._bekannt()
         spitzen = rowboat.datei_spitzen(self.repo, {e.datei for e in ledger})
@@ -714,17 +757,27 @@ class _Lauf:
         liste = pruefliste_laden(konfig)
         punkte: list[Pruefpunkt] = []
         ausgefallen: list[str] = []
+        aufbau: list[rowboat.Notiz] = []
+        aufbau_ausgefallen: list[str] = []
+        aufbau_zustand: list[str] = []
+        if aufbau_einstellung(konfig).aktiv:
+            aufbau, aufbau_ausgefallen, aufbau_zustand = self._aufbau_laden(punkte)
         # Mitbauen und Zustand, deterministisch; Zustand zaehlt dieselben offenen Punkte wie die Pruefliste
         zusatz: list[object] = list(rowboat_seiten.seiten(
             graph, self.repo, {"offen": rowboat.offene_ohne_erledigte(liste["offen"], vermerke)},
-            ordner=konfig.rowboat_notizen, fehler=punkte, ausgefallen=ausgefallen))
+            ordner=konfig.rowboat_notizen, fehler=punkte, ausgefallen=ausgefallen, aufbau=aufbau_zustand))
+        ausgefallen += aufbau_ausgefallen
         links = rowboat_seiten.index_links(konfig.rowboat_notizen)
+        systemseite = konfig.rowboat_wissen / konfig.rowboat_notizen / aufbau_seiten.SYSTEM_REL
+        if aufbau or (aufbau_ausgefallen and systemseite.is_file()):  # ausgefallen: nur, wenn es sie schon gibt
+            links.append(aufbau_seiten.index_link(konfig.rowboat_notizen))
         if erzaehlt is not None:
             zusatz += erzaehlt.zusatz
             ausgefallen += erzaehlt.ausgefallen
             if rowboat_erzaehlt.WAS_IST_REL in erzaehlt.vorhanden:  # Fix-Runde 1 (Minor 7): erst, wenn es sie gibt
                 links = [f"[[{konfig.rowboat_notizen}/{rowboat_erzaehlt.WAS_IST_TITEL}]] – was man mit VibeMind "
                          "machen kann", *links]
+        zusatz += aufbau  # zuletzt: ein Schreibfehler an einer Aufbau-Seite haelt keine erzaehlte auf
         geschrieben = rowboat.notizen_schreiben(
             graph, liste["offen"], ledger, konfig.rowboat_wissen, konfig.rowboat_notizen, self.lauf,
             manifest_pfad=rowboat.manifest_pfad(konfig), commits=commits, spitzen=spitzen, vermerke=vermerke,
@@ -732,6 +785,8 @@ class _Lauf:
             melden=self.melden, pruefpunkte=punkte, zusatz=zusatz, zusatz_ausgefallen=ausgefallen,
             zusatz_links=links, trocken=trocken, spaces=erzaehlt is None,
             vorhandene_seiten=erzaehlt.vorhanden if erzaehlt is not None else None)
+        if aufbau and not trocken:
+            self._aufbau_merken()
         return geschrieben, punkte
 
     # ----- Erzaehlte Seiten (Task 9, D11) -----
@@ -2378,6 +2433,23 @@ def _melder(melden: Melden | None) -> Melden:
     return melden if melden is not None else (lambda _zeile: None)
 
 
+def _aufbau_schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any], budget: Any,
+                    uhr: Callable[[], float], melden: Melden) -> None:
+    """Selbstdoku Stufe 1: der Aufbau-Schritt nach dem Lauf, unter derselben Sperre. Wirft nie; ist er aus, kostet er nur
+    den Blick in die Einstellung (`aufbau.lauf` laedt den Judge und wird deshalb erst hier importiert)."""
+    try:
+        if not aufbau_einstellung(konfig).aktiv:
+            return
+        from .aufbau import lauf as aufbau_lauf
+
+        aufbau_lauf.schritt(konfig, jetzt=jetzt, laufzeit=laufzeit, budget=budget, uhr=uhr, melden=melden)
+    except Exception as fehler:  # noqa: BLE001 - der Schritt darf den Tick nicht umwerfen
+        try:
+            melden(f"Aufbau: {type(fehler).__name__}")
+        except Exception:  # noqa: BLE001 - auch eine gescheiterte Meldung nicht
+            pass
+
+
 def tick(konfig: Konfig, *, jetzt: datetime, erzwingen: bool = False, laufzeit: Callable[..., Any] = subprocess.run,
          ohne_llm: bool = False, budget: Any = None,
          drift: Callable[[Path], set[umschreiben.DriftFehler]] | None = None,
@@ -2405,4 +2477,7 @@ def tick(konfig: Konfig, *, jetzt: datetime, erzwingen: bool = False, laufzeit: 
         if not frei:
             melden("Sperre: ein anderer Lauf hält tick.lock – übersprungen (laeuft_schon)")
             return TickErgebnis(f"{jetzt:%Y-%m-%dT%H:%M:%S}", [], 0, 0, 0, 0, None, "laeuft_schon")
-        return lauf.laufen()
+        ergebnis = lauf.laufen()
+        if not ohne_llm:  # auch nach einem uebersprungenen Lauf; `laufzeit` ist die echte, nicht die zaehlende
+            _aufbau_schritt(konfig, jetzt=jetzt, laufzeit=laufzeit, budget=budget, uhr=uhr, melden=melden)
+        return ergebnis

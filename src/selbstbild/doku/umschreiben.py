@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .anker import Beleg
+from .prozesse import Ergebnis as _Ergebnis
+from .prozesse import laufen as _laufen
 
 log = logging.getLogger(__name__)
 
@@ -120,59 +122,6 @@ def ledger_anhaengen(pfad: Path, eintrag: LedgerEintrag | Mapping[str, object]) 
         f.write(zeile.encode("utf-8"))
         f.flush()
         os.fsync(f.fileno())
-
-
-# --- Prozesse -----------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class _Ergebnis:
-    code: int
-    aus: bytes
-    err: bytes
-
-    @property
-    def text(self) -> str:
-        return self.aus.decode("utf-8", errors="replace")
-
-    @property
-    def fehlertext(self) -> str:
-        return self.err.decode("utf-8", errors="replace")
-
-
-def _baum_beenden(proc: subprocess.Popen[bytes]) -> None:
-    """Prozess samt Kindern beenden; geerbte Pipes von Enkeln sollen nicht ewig offen bleiben."""
-    if os.name == "nt":
-        try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                           capture_output=True, timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-
-
-def _laufen(befehl: Sequence[str], *, eingabe: bytes | None = None, timeout: float,
-            cwd: Path | None = None, env: Mapping[str, str] | None = None) -> _Ergebnis:
-    """Ohne Shell starten; bei Timeout den ganzen Prozessbaum beenden und TimeoutExpired werfen."""
-    proc = subprocess.Popen(
-        list(befehl), stdin=subprocess.PIPE if eingabe is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=str(cwd) if cwd is not None else None, env=dict(env) if env is not None else None,
-    )
-    try:
-        aus, err = proc.communicate(eingabe, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _baum_beenden(proc)
-        try:
-            proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            for strom in (proc.stdout, proc.stderr):
-                if strom is not None:
-                    strom.close()
-        raise subprocess.TimeoutExpired(list(befehl), timeout) from None
-    return _Ergebnis(proc.returncode, aus, err)
 
 
 # --- Git ----------------------------------------------------------------------------------

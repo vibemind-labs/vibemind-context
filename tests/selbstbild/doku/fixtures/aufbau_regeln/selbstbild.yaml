@@ -1,0 +1,22 @@
+# Kleinste gueltige Regeldatei mit dem Block des Aufbau-Schritts. Die Zeile `aufbau:` ist zeichengleich mit dem
+# Schnipsel in docs/selbstbild/STUFE7.md (`test_schnipsel_in_stufe7_ist_der_getestete_block`).
+doku:
+  spaces:
+    sales-claw: {wurzel: vibemind-os/spaces/sales-claw, mcp_muster: werkzeuge}
+  ausschluss_namen: []
+  ausschluss_pfade: []
+  ketten_md: ""
+  compose_live: []
+  sql_wurzeln: []
+  dienste_yaml: ""
+  waechter_zustandsdatei: ""
+  waechter_zuordnung: {}
+  tick_minuten: 30
+  marker: lokal/anstoss
+  agent: doku-loop
+  judge_modell: sonnet
+  claude_bin: claude
+  rowboat_wissen: lokal/wissen
+  rowboat_notizen: Doku
+  rowboat_urteile: Doku-Urteile/Urteile.md
+  aufbau: {aktiv: false, spaces: [sales-claw], agent: doku-beschreiber, modell: haiku, von: "22:00", bis: "00:00", reserve: 100}

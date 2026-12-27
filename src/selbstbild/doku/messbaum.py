@@ -39,6 +39,7 @@ import dataclasses
 import json
 import os
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -330,9 +331,9 @@ def _wurzel_pruefen(wurzel: Path, repo: Path) -> None:
         raise MessbaumFehler("pfad_im_repo")
 
 
-def _zustand_lesen(konfig: Konfig) -> dict[str, object]:
+def _zustand_lesen(zustand: Path) -> dict[str, object]:
     try:
-        daten = json.loads(_zustand_pfad(konfig).read_text(encoding="utf-8"))
+        daten = json.loads(zustand.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return daten if isinstance(daten, dict) else {}
@@ -343,36 +344,53 @@ def _liste(daten: dict[str, object], schluessel: str) -> list[str]:
     return [str(x) for x in wert] if isinstance(wert, list) else []
 
 
-def bereitstellen(konfig: Konfig) -> Messbaum:
-    """Messbaum auf den Stand der echten Checkouts bringen (aussen `HEAD`, je initialisiertem Submodul dessen
-    `HEAD`). Wirft `MessbaumFehler`; aendert nie etwas im echten Arbeitsbaum oder an Branches."""
-    repo = Path(konfig.repo)
-    wurzel = messbaum_pfad(konfig)
-    _wurzel_pruefen(wurzel, repo)
+def hooks_bereitstellen(konfig: Konfig) -> Path:
+    """Der leere Hooks-Ordner; `MessbaumFehler`, wenn etwas darin liegt."""
     hooks = hooks_pfad(konfig)
     hooks.mkdir(parents=True, exist_ok=True)
     if any(hooks.iterdir()):
         raise MessbaumFehler("hooks_ordner_nicht_leer")
-    kopf = _initialisiert(repo, hooks)
-    if kopf is None:
-        raise MessbaumFehler("kein_head")
-    subs, leer = submodule_finden(repo, hooks)
+    return hooks
+
+
+def baum_an(konfig: Konfig, wurzel: Path, zustand: Path, kopf: str, subs: Mapping[str, tuple[Path, str]],
+            leer: tuple[str, ...]) -> Messbaum:
+    """Baum aus detached Worktrees unter `wurzel` auf die genannten Commits bringen: aussen `kopf`, je Submodul
+    (repo-relativ -> (echter Checkout, Commit)) seinen; `zustand` ist die Zustandsdatei dieses Baums. Wirft
+    `MessbaumFehler`; aendert nie etwas im echten Arbeitsbaum oder an Branches."""
+    repo = Path(konfig.repo)
+    _wurzel_pruefen(wurzel, repo)
+    hooks = hooks_bereitstellen(konfig)
     _bereit(repo, wurzel, kopf, wurzel, "", hooks)
     for rel in sorted(subs, key=lambda r: (r.count("/"), r)):  # Eltern vor Kindern
         quelle, k = subs[rel]
         _bereit(quelle, wurzel / rel, k, wurzel, rel, hooks)
     # eigene Worktrees nicht mehr initialisierter Submodule entfernen (sonst misst der Loop alten Code); was nicht
     # entfernt werden kann, bleibt im Zustand, wird beim naechsten Mal erneut versucht und in `status` gezeigt
-    daten = _zustand_lesen(konfig)
+    daten = _zustand_lesen(zustand)
     weg = {*_liste(daten, "submodule"), *_liste(daten, "entfernen_offen")} - set(subs)
     offen = [rel for rel in sorted(weg, key=lambda r: -r.count("/")) if not _entfernen(wurzel / rel, wurzel, hooks)]
     commits = {"": kopf, **{rel: k for rel, (_, k) in subs.items()}}
-    _atomar(_zustand_pfad(konfig), json.dumps(
+    _atomar(zustand, json.dumps(
         {"submodule": sorted(subs), "commits": commits, "nicht_messbar": list(leer), "entfernen_offen": sorted(offen)},
         ensure_ascii=False, indent=1, sort_keys=True) + "\n")
     mess = dataclasses.replace(konfig, repo=wurzel,
                                waechter_zustandsdatei=str(repo / konfig.waechter_zustandsdatei))
     return Messbaum(mess, wurzel, commits, leer)
+
+
+def bereitstellen(konfig: Konfig) -> Messbaum:
+    """Messbaum auf den Stand der echten Checkouts bringen (aussen `HEAD`, je initialisiertem Submodul dessen
+    `HEAD`). Wirft `MessbaumFehler`; aendert nie etwas im echten Arbeitsbaum oder an Branches."""
+    repo = Path(konfig.repo)
+    wurzel = messbaum_pfad(konfig)
+    _wurzel_pruefen(wurzel, repo)
+    hooks = hooks_bereitstellen(konfig)
+    kopf = _initialisiert(repo, hooks)
+    if kopf is None:
+        raise MessbaumFehler("kein_head")
+    subs, leer = submodule_finden(repo, hooks)
+    return baum_an(konfig, wurzel, _zustand_pfad(konfig), kopf, subs, leer)
 
 
 def messbaum_bereitstellen(konfig: Konfig) -> Konfig:
@@ -384,7 +402,7 @@ def messbaum_bereitstellen(konfig: Konfig) -> Konfig:
 def messbaum_status(konfig: Konfig) -> dict[str, object]:
     """Fuer `status`: Ordner, Zahl der Worktrees, Commit aussen, nicht messbare Submodule, offene Entfernungen."""
     wurzel = messbaum_pfad(konfig)
-    daten = _zustand_lesen(konfig)
+    daten = _zustand_lesen(_zustand_pfad(konfig))
     commits = daten.get("commits")
     commits = commits if isinstance(commits, dict) else {}
     return {"pfad": str(wurzel), "vorhanden": (wurzel / ".git").is_file(), "worktrees": len(commits),
@@ -427,7 +445,7 @@ def vorhanden_lesend(konfig: Konfig, timeout: int = 60) -> Messbaum | None:
     hinweis = ""
     try:
         _wurzel_pruefen(wurzel, repo)
-        daten = _zustand_lesen(konfig)
+        daten = _zustand_lesen(_zustand_pfad(konfig))
         commits = daten.get("commits")
         if not isinstance(commits, dict) or not commits:
             return None
