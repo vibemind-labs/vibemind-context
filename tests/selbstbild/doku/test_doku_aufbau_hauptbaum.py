@@ -1,0 +1,264 @@
+"""Selbstdoku Stufe 1, Task 2: zweiter Messbaum am Hauptzweig der Gegenstelle. Echte kleine Git-Repos unter tmp_path;
+die Gegenstelle ist ein zweites lokales Repo, der lokale Ordner liegt unter tmp_path/lokal."""
+from __future__ import annotations
+
+import dataclasses
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from doku_vm import VORLAGE
+
+from selbstbild.doku import konfig as konfig_modul
+from selbstbild.doku import messbaum
+from selbstbild.doku.aufbau.hauptbaum import abweichung, bereitstellen, geaenderte, hauptzweig
+from selbstbild.doku.konfig import Konfig
+
+JETZT = datetime(2026, 12, 27, 22, 5, tzinfo=timezone.utc)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "core.quotepath=false", "-c", "protocol.file.allow=always", "-C", str(repo),
+                           *args], capture_output=True, text=True, encoding="utf-8", check=True, timeout=60).stdout
+
+
+def _sha(repo: Path, was: str = "HEAD") -> str:
+    return _git(repo, "rev-parse", was).strip()
+
+
+def _einrichten(repo: Path) -> None:
+    for k, v in (("user.name", "Test"), ("user.email", "test@example.invalid"), ("core.autocrlf", "false"),
+                 ("commit.gpgsign", "false")):
+        _git(repo, "config", k, v)
+
+
+def _commit(repo: Path, name: str, text: str) -> str:
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", name)
+    return _sha(repo)
+
+
+def _neu(pfad: Path, name: str, text: str) -> Path:
+    pfad.mkdir(parents=True)
+    _git(pfad, "init", "-q", "-b", "main")
+    _einrichten(pfad)
+    _commit(pfad, name, text)
+    return pfad
+
+
+@dataclass(frozen=True)
+class Repos:
+    konfig: Konfig
+    aussen: Path
+    sub: Path  # echter Checkout, steht auf `arbeit`
+    gegenstelle: Path  # `origin` von `sub`
+    sha_origin_main: str
+
+
+@pytest.fixture
+def repos(tmp_path, monkeypatch) -> Repos:
+    """aussen (ohne Gegenstelle) -> sub (Zweig `arbeit` mit neu.py, `origin/main` ohne sie)."""
+    lokal = tmp_path / "lokal"
+    monkeypatch.setenv("LOCALAPPDATA", str(lokal))
+    gegenstelle = _neu(tmp_path / "gegenstelle", "lib.py", "X = 1\n")
+    aussen = _neu(tmp_path / "aussen", "README.md", "aussen\n")
+    _git(aussen, "submodule", "add", "-q", str(gegenstelle), "sub")
+    sub = aussen / "sub"
+    _einrichten(sub)
+    _git(sub, "remote", "set-head", "origin", "-a")
+    _git(sub, "checkout", "-q", "-b", "arbeit")
+    _commit(sub, "neu.py", "NEU = 1\n")
+    roh = yaml.safe_load(VORLAGE.read_text(encoding="utf-8"))
+    roh.update({"spaces": {"a": {"wurzel": "sub", "mcp_muster": "werkzeuge"}},
+                "marker": str(lokal / "VibeMind" / "doku_loop" / "anstoss"), "waechter_zustandsdatei": "logs/w.json"})
+    (aussen / "config").mkdir()
+    (aussen / "config" / "doku_loop.yaml").write_text(yaml.safe_dump(roh, allow_unicode=True), encoding="utf-8")
+    _git(aussen, "add", "-A")
+    _git(aussen, "commit", "-q", "-m", "start")
+    konfig = dataclasses.replace(konfig_modul.laden(aussen / "config" / "doku_loop.yaml"), repo=aussen)
+    return Repos(konfig, aussen, sub, gegenstelle, _sha(gegenstelle))
+
+
+class Zaehler:
+    """Echte `laufzeit`, die ihre Aufrufe merkt."""
+
+    def __init__(self) -> None:
+        self.aufrufe: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+        self.aufrufe.append(argv)
+        return subprocess.run(argv, **kw)
+
+
+def fetch_scheitert(argv: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(argv, 128, b"", b"fatal: unable to access\n")
+
+
+def fetch_haengt(argv: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+    raise subprocess.TimeoutExpired(argv, 1)
+
+
+def test_submodul_am_hauptzweig_nicht_am_arbeitszweig(repos):
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    assert hb.quelle["sub"] == "hauptzweig" and hb.geholt is True
+    assert not (hb.wurzel / "sub" / "neu.py").exists()
+    assert (hb.wurzel / "sub" / "lib.py").is_file()
+    assert hb.commits["sub"] == repos.sha_origin_main
+    assert hb.konfig.repo == hb.wurzel
+    assert Path(hb.konfig.waechter_zustandsdatei) == repos.aussen / "logs/w.json"
+
+
+def test_repo_ohne_gegenstelle_bleibt_bei_head(repos):
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    assert hb.quelle[""] == "head" and hb.commits[""] == _sha(repos.aussen)
+    assert hauptzweig(repos.aussen) is None and hauptzweig(repos.sub) == "origin/main"
+
+
+def test_submodul_ohne_origin_head_bleibt_bei_head(repos):
+    _git(repos.sub, "remote", "set-head", "origin", "-d")
+    laufzeit = Zaehler()
+    hb = bereitstellen(repos.konfig, jetzt=JETZT, laufzeit=laufzeit)
+    assert hb.quelle["sub"] == "head" and hb.commits["sub"] == _sha(repos.sub)
+    assert (hb.wurzel / "sub" / "neu.py").is_file()
+    assert laufzeit.aufrufe == [] and hb.geholt is False
+
+
+def test_origin_head_auf_fehlenden_zweig_bleibt_bei_head(repos):
+    _git(repos.sub, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/fort")
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    assert hb.quelle["sub"] == "head" and hb.commits["sub"] == _sha(repos.sub) and hb.geholt is False
+
+
+def test_holen_bringt_neuen_stand_der_gegenstelle(repos):
+    bereitstellen(repos.konfig, jetzt=JETZT)
+    neu = _commit(repos.gegenstelle, "frisch.py", "F = 1\n")
+    laufzeit = Zaehler()
+    hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=30), laufzeit=laufzeit)
+    assert hb.commits["sub"] == neu and (hb.wurzel / "sub" / "frisch.py").is_file()
+    assert [a[-4:] for a in laufzeit.aufrufe] == [["fetch", "origin", "main", "--no-tags"]]
+
+
+@pytest.mark.parametrize("laufzeit", [fetch_scheitert, fetch_haengt])
+def test_holen_scheitert_nimmt_letzten_bekannten_stand(repos, laufzeit):
+    _commit(repos.gegenstelle, "frisch.py", "F = 1\n")
+    hb = bereitstellen(repos.konfig, jetzt=JETZT, laufzeit=laufzeit)
+    assert hb.geholt is False and hb.commits["sub"] == repos.sha_origin_main
+    assert hb.quelle["sub"] == "hauptzweig"
+
+
+def test_holen_hoechstens_alle_30_minuten(repos):
+    laufzeit = Zaehler()
+    bereitstellen(repos.konfig, jetzt=JETZT, laufzeit=laufzeit)
+    assert len(laufzeit.aufrufe) == 1
+    _commit(repos.gegenstelle, "frisch.py", "F = 1\n")
+    hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=10), laufzeit=laufzeit)
+    assert len(laufzeit.aufrufe) == 1 and hb.geholt is False
+    assert hb.commits["sub"] == repos.sha_origin_main and hb.quelle["sub"] == "hauptzweig"
+    assert bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=30), laufzeit=laufzeit).geholt is True
+    assert len(laufzeit.aufrufe) == 2
+
+
+def test_gescheitertes_holen_zaehlt_als_versuch(repos):
+    bereitstellen(repos.konfig, jetzt=JETZT, laufzeit=fetch_scheitert)
+    laufzeit = Zaehler()
+    bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=10), laufzeit=laufzeit)
+    assert laufzeit.aufrufe == []
+
+
+@pytest.mark.parametrize("inhalt", ["kaputt", "[]", '{"sub": 7}', '{"sub": "gestern"}'])
+def test_unlesbarer_zeitstempel_holt_erneut(repos, inhalt):
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    stempel = hb.wurzel.parent / f"{hb.wurzel.name}.geholt.json"
+    assert stempel.is_file()
+    stempel.write_text(inhalt, encoding="utf-8")
+    assert bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=1)).geholt is True
+
+
+def test_geaenderte_nennt_dateien_zwischen_zwei_commits(repos):
+    alt = _sha(repos.sub)
+    (repos.sub / "lib.py").unlink()
+    neu = _commit(repos.sub, "ordner/ä.py", "A = 1\n")
+    assert geaenderte(repos.sub, alt, neu) == ["ordner/ä.py"]
+    _git(repos.sub, "commit", "-q", "-am", "lib.py weg")
+    assert geaenderte(repos.sub, alt, "HEAD") == ["lib.py", "ordner/ä.py"]
+    assert geaenderte(repos.sub, neu, neu) == []
+
+
+def test_geaenderte_unbekannter_alter_commit_ist_none(repos):
+    assert geaenderte(repos.sub, "0" * 40, "HEAD") is None
+    assert geaenderte(repos.sub, "", "HEAD") is None
+
+
+def _zustand(repo: Path) -> tuple[str, ...]:
+    return (_git(repo, "branch", "--show-current"), _sha(repo), _git(repo, "status", "--porcelain"),
+            _git(repo, "for-each-ref", "refs/heads"), _git(repo, "stash", "list"))
+
+
+def test_echter_checkout_bleibt_unberuehrt(repos):
+    (repos.sub / "lib.py").write_text("X = 99\n", encoding="utf-8")
+    (repos.sub / "lose.txt").write_text("untracked\n", encoding="utf-8")
+    vorher = (_zustand(repos.aussen), _zustand(repos.sub))
+    _commit(repos.gegenstelle, "frisch.py", "F = 1\n")
+    bereitstellen(repos.konfig, jetzt=JETZT)
+    bereitstellen(repos.konfig, jetzt=JETZT + timedelta(hours=1))
+    assert (_zustand(repos.aussen), _zustand(repos.sub)) == vorher
+    assert (repos.sub / "lib.py").read_text(encoding="utf-8") == "X = 99\n"
+
+
+def test_holen_fuehrt_keine_hooks_des_checkouts_aus(repos, tmp_path):
+    spur, hooks = tmp_path / "spur", tmp_path / "echte_hooks"
+    hooks.mkdir()
+    (hooks / "reference-transaction").write_text(f'#!/bin/sh\necho x >> "{spur.as_posix()}"\n', encoding="utf-8")
+    _git(repos.sub, "config", "core.hooksPath", hooks.as_posix())
+    neu = _commit(repos.gegenstelle, "frisch.py", "F = 1\n")
+    assert bereitstellen(repos.konfig, jetzt=JETZT).commits["sub"] == neu
+    assert not spur.exists()
+
+
+def test_neben_dem_messbaum_der_schleife(repos):
+    m = messbaum.bereitstellen(repos.konfig)
+    status = messbaum.messbaum_status(repos.konfig)
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    assert hb.wurzel == m.wurzel.parent / m.wurzel.name.replace("messbaum-", "hauptbaum-")
+    assert (m.wurzel / "sub" / "neu.py").is_file() and not (hb.wurzel / "sub" / "neu.py").exists()
+    assert messbaum.messbaum_status(repos.konfig) == status  # eigene Zustandsdatei
+    assert messbaum.bereitstellen(repos.konfig).commits == m.commits
+
+
+def test_verschachteltes_submodul_nur_am_arbeitszweig_bleibt_bestehen(repos, tmp_path):
+    """Der Hauptzweig von `sub` kennt `innen` noch nicht: der Worktree liegt dort als fremder Ordner im Elternbaum
+    und darf dessen Aufraeumen (`clean -fdx`) ueberstehen."""
+    innen = _neu(tmp_path / "q_innen", "i.py", "I = 1\n")
+    _git(repos.sub, "submodule", "add", "-q", str(innen), "innen")
+    _git(repos.sub, "commit", "-q", "-m", "innen")
+    for minuten in (0, 40):
+        hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=minuten))
+        assert hb.quelle["sub/innen"] == "hauptzweig" and (hb.wurzel / "sub/innen/i.py").is_file()
+
+
+def test_abweichung_zaehlt_commits_beider_seiten(repos):
+    _commit(repos.sub, "zwei.py", "Z = 2\n")
+    _commit(repos.gegenstelle, "frisch.py", "F = 1\n")
+    _git(repos.sub, "fetch", "-q", "origin")
+    assert abweichung(repos.sub, "origin/main") == 3
+    _git(repos.sub, "checkout", "-q", "--detach", "origin/main")
+    assert abweichung(repos.sub, "origin/main") == 0
+
+
+def test_abweichung_unbekannter_zweig_ist_none(repos):
+    assert abweichung(repos.sub, "origin/fort") is None
+
+
+def test_ohne_head_ist_messbaum_fehler(repos, tmp_path):
+    leer = tmp_path / "leer"
+    leer.mkdir()
+    _git(leer, "init", "-q")
+    with pytest.raises(messbaum.MessbaumFehler) as fehler:
+        bereitstellen(dataclasses.replace(repos.konfig, repo=leer), jetzt=JETZT)
+    assert fehler.value.grund == "kein_head"
