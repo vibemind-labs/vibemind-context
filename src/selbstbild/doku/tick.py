@@ -769,6 +769,9 @@ class _Lauf:
         zusatz += aufbau
         ausgefallen += aufbau_ausgefallen
         links = rowboat_seiten.index_links(konfig.rowboat_notizen)
+        systemseite = konfig.rowboat_wissen / konfig.rowboat_notizen / aufbau_seiten.SYSTEM_REL
+        if aufbau or (aufbau_ausgefallen and systemseite.is_file()):  # ausgefallen: nur, wenn es sie schon gibt
+            links.append(aufbau_seiten.index_link(konfig.rowboat_notizen))
         if erzaehlt is not None:
             zusatz += erzaehlt.zusatz
             ausgefallen += erzaehlt.ausgefallen

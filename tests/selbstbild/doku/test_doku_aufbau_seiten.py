@@ -23,7 +23,7 @@ from test_doku_tick import _anstoss, _pruefliste, _seed, _tick, fx  # noqa: F401
 
 W = "spaces/sales-claw"
 HINWEIS = "Hauptzweig abc1234"
-BEGIN, END = "<!-- graph:begin aufbau -->", "<!-- graph:end aufbau -->"
+BEGIN, END = "<!-- graph:begin aufbau -->", "<!-- graph:end -->"
 TEXTE = {
     "bereich:sales-claw/claw": {"kurz": "Kern des Agenten.", "text": "Der Bereich steuert den Agenten."},
     "space:sales-claw": {"kurz": "Vertriebs-Agent.", "text": "Der Space betreibt den Vertrieb."},
@@ -513,6 +513,44 @@ def test_inaktiv_keine_aenderung_am_tick(bereit, aufruf, monkeypatch):
     assert aufruf == [([rowboat_seiten.MITBAUEN_REL, rowboat_seiten.ZUSTAND_REL], [])]
     assert (_doku(fx) / "Zustand.md").read_bytes() == vorher
     assert not (_doku(fx) / "Aufbau").exists()
+
+
+INDEX_LINK = "- [[Doku/Aufbau/VibeMind]] – Aufbau"
+
+
+def _index(fx) -> list[str]:
+    return (_doku(fx) / "Index.md").read_text(encoding="utf-8").split("\n")
+
+
+def test_index_verlinkt_die_systemseite(bereit):
+    fx = _aktiv(bereit)
+    assert INDEX_LINK not in _index(fx)
+    seiten.ablegen(fx.konfig, _notizen(), [])
+    _tick(fx)
+    assert _index(fx).count(INDEX_LINK) == 1
+    (_doku(fx) / "Index.md").unlink()
+    _seite_weg(fx.konfig)  # keine Seite ladbar, die geschriebene steht noch: der Link bleibt
+    _anstoss(fx)
+    _tick(fx)
+    assert _index(fx).count(INDEX_LINK) == 1
+
+
+def test_index_verlinkt_keine_nie_geschriebene_systemseite(bereit):
+    fx = _aktiv(bereit)
+    seiten.ablegen(fx.konfig, _notizen(), [])
+    _seite_weg(fx.konfig)
+    _tick(fx)
+    assert not (_doku(fx) / "Aufbau").exists() and INDEX_LINK not in _index(fx)
+
+
+def test_index_ohne_link_wenn_inaktiv(bereit):
+    fx = bereit
+    vorher = _index(fx)
+    seiten.ablegen(fx.konfig, _notizen(), [])
+    (_doku(fx) / "Index.md").unlink()
+    _tick(fx)
+    ohne_lauf = [[z for z in index if not z.startswith("lauf:")] for index in (vorher, _index(fx))]
+    assert ohne_lauf[0] == ohne_lauf[1] and INDEX_LINK not in vorher
 
 
 def _aufbau_punkte(fx) -> list[str]:

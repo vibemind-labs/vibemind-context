@@ -32,6 +32,7 @@ from pathlib import Path
 from .. import rowboat, rowboat_seiten
 from ..graph import Graph
 from ..konfig import Konfig
+from ..render_ketten import MARKER_BEGIN, MARKER_END
 from ..rowboat import INDEX_NAME, Notiz
 from ..stand import lokaler_ordner, repo_schluessel
 from . import diagramm
@@ -39,14 +40,14 @@ from .einheiten import WURZEL_BEREICH, bereich_von
 from .speicher import Eintrag
 
 __all__ = [
-    "AUFBAU", "TEILUNG_AB", "abdeckung", "ablegen", "bauen", "bekannte_pfade", "geschrieben_merken", "laden",
-    "offen_fuer_rowboat", "zeiger_pfad", "zustand_zeilen",
+    "AUFBAU", "SYSTEM_REL", "TEILUNG_AB", "abdeckung", "ablegen", "bauen", "bekannte_pfade", "geschrieben_merken",
+    "index_link", "laden", "offen_fuer_rowboat", "zeiger_pfad", "zustand_zeilen",
 ]
 
 AUFBAU = "Aufbau"  # Unterordner unter `konfig.rowboat_notizen`
 SYSTEM = "VibeMind"
-BLOCK_BEGIN = "<!-- graph:begin aufbau -->"
-BLOCK_ENDE = "<!-- graph:end aufbau -->"
+SYSTEM_REL = f"{AUFBAU}/{SYSTEM}.md"
+BLOCK_BEGIN = MARKER_BEGIN.format(block="aufbau")
 TEILUNG_AB = 60  # Tabellenzeilen, ab denen ein Bereich je Unterordner eine Seite bekommt
 MAX_NAMEN_JE_ZELLE = 8
 DIREKT = "(direkt)"  # Dateien direkt im Ordner des Bereichs
@@ -151,8 +152,9 @@ class _Bauer:
         self.namen_je_datei = self._namen_je_datei()
 
     def _namen_je_datei(self) -> dict[tuple[str, str], set[str]]:
-        """(Kantenart, Datei) -> Namen der Routen bzw. Werkzeuge. `bauen` haengt die Kante an das Symbol, wenn es eines
-        gibt, sonst an das Modul; beide tragen die Datei."""
+        """(Kantenart, Datei) -> Namen der Routen bzw. Werkzeuge. Gelesen werden die Kanten jedes Knotens der
+        Datei, nicht nur die ihres Moduls: `bauen._Bau.quelle` haengt sie an das Symbol, wenn es eines gibt, und nur sonst
+        an das Modul."""
         namen: dict[tuple[str, str], set[str]] = {}
         for e in self.graph.kanten.values():
             quelle = self.graph.knoten.get(e.von)
@@ -182,7 +184,7 @@ class _Bauer:
     def seite(self, pfad: str, titel: str, zurueck: str, absatz: str | None, block: Sequence[str]) -> None:
         inhalt = "\n".join([
             f"# {titel}", "", f"Zurück: {self.link(zurueck)}", "", f"Stand: {self.stand}", "",
-            *([absatz, ""] if absatz else []), BLOCK_BEGIN, "", *block, "", BLOCK_ENDE]) + "\n"
+            *([absatz, ""] if absatz else []), BLOCK_BEGIN, "", *block, "", MARKER_END]) + "\n"
         kopf = rowboat_seiten._kopf(hashlib.sha256(inhalt.encode("utf-8")).hexdigest())
         self.notizen.append(Notiz(f"{pfad}.md", kopf + inhalt))
 
@@ -294,6 +296,11 @@ def bauen(dateien: Mapping[str, Mapping[str, Eintrag]], bereich: Mapping[str, st
     bauer = _Bauer(texte, graph, stand_hinweis, wurzeln, ordner)
     bauer.system(dateien, bereich)
     return sorted(bauer.notizen, key=lambda n: n.rel)
+
+
+def index_link(ordner: str = "Doku") -> str:
+    """Zeile fuer `zusatz_links` von `notizen_schreiben`, wie `rowboat_seiten.index_links`."""
+    return f"[[{ordner}/{SYSTEM_REL.removesuffix('.md')}]] – Aufbau"
 
 
 # ---------- Ablage (lokal) ----------
