@@ -11,7 +11,7 @@ Der Aufbau-Schritt beschreibt jede Code-Datei eines Space mit einem Satz und fas
 Der Schritt läuft am Ende jedes Ticks, unter derselben Sperre (`tick.lock`), auch wenn der Tick selbst nichts zu tun hatte. Bei `tick --ohne-llm`, bei `tick --trocken` und bei belegter Sperre läuft er nicht.
 
 1. Prüfen, ob im äußeren Repo geschrieben werden darf: richtiger Zweig, keine laufende Git-Operation, keine fremde Änderung an den Stand-Dateien.
-2. Den Hauptbaum bereitstellen: eine eigene Arbeitskopie am Bezugszweig jedes Repos. Geholt wird je Zweig höchstens alle 30 Minuten, und nur für das äußere Repo, die Repos der gewählten Spaces und die in `zweige` genannten. Alle übrigen stehen auf dem `HEAD` ihres Checkouts. Ein Schritt holt zusammen höchstens 150 Sekunden; was übrig bleibt, behält den letzten bekannten Stand und kommt beim nächsten Mal zuerst.
+2. Den Hauptbaum bereitstellen: eine eigene Arbeitskopie am Bezugszweig jedes Repos. Geholt wird je Zweig höchstens alle 30 Minuten, und nur für das äußere Repo, die Repos der gewählten Spaces und die in `zweige` genannten. Alle übrigen stehen am Hauptzweig, wie ihr Checkout ihn zuletzt kannte. Ein Schritt holt zusammen höchstens 150 Sekunden; was übrig bleibt, behält den letzten bekannten Stand und kommt beim nächsten Mal zuerst.
 3. Früh enden, wenn sich seit dem letzten Schritt nichts geändert hat und keine Arbeit übrig ist.
 4. Die Dateien mit dem Stand vergleichen. Neue und geänderte Dateien werden `offen`, verschwundene entfernt.
 5. Die Karte laden oder neu bauen.
@@ -26,7 +26,7 @@ Der Schritt läuft am Ende jedes Ticks, unter derselben Sperre (`tick.lock`), au
 - Neue Dateien (Erstlauf) nur im Zeitfenster und nur, solange mehr als `reserve` Aufrufe des Tages übrig sind.
 - Geänderte Dateien und fällige Stufen zu jeder Tageszeit.
 - Eine Stufe wartet, bis darunter nichts mehr offen ist. Zurückgestelltes und Ruhendes hält sie nicht auf.
-- Nach 240 Sekunden beginnt ein Schritt keine neue Datei oder Stufe mehr. Ein laufender Aufruf endet spätestens nach 180 Sekunden, samt allen Prozessen, die er gestartet hat.
+- Nach 240 Sekunden beginnt ein Schritt keine neue Datei oder Stufe mehr. Ein laufender Aufruf wird nach 180 Sekunden samt den Prozessen beendet, die er gestartet hat; das dauert höchstens 8 Sekunden länger. Ist der direkte Prozess dann schon beendet, lässt sich ein von ihm gestarteter Prozess nicht mehr finden: Er wird aufgegeben und kann weiterlaufen, der Schritt geht trotzdem weiter.
 - Nur, wenn sich die Antwort merken lässt: Vor dem ersten Aufruf prüft der Schritt, ob Antwort-Speicher und Störungs-Datei schreibbar sind.
 
 **Nicht beschrieben** werden Dateien mit einem dieser Gründe: `test`, `erzeugt`, `leer`, `daten`, `zu_gross` (ab 1 MB), `nicht_lesbar`, `geheimnis`. Sie stehen als `ausgenommen` im Stand.
@@ -300,6 +300,7 @@ Wieder nach vorn geht es wie beim Ausrollen: erst der Code, dann der Block.
 - **Struktur der Unter-Repos:** Welche Unter-Repos es gibt, bestimmt der `HEAD` der Checkouts, nicht der Bezugszweig. Ein Repo, das nur am Bezugszweig dazukommt, bleibt ohne Meldung ein leerer Ordner. Eines, das dort entfernt wurde, wird weiter ausgecheckt. Ist ein Pfad am Bezugszweig ein Ordner mit Dateien und im Checkout ein Repo, endet der Schritt mit `hauptbaum:fremder_pfad:…`.
 - **Karte und Regeldatei:** Der Schlüssel der gemerkten Karte deckt die Repos der gewählten Spaces, nicht die Regeldatei. Nach einer Änderung an einer Space-Wurzel oder an den Ausschlüssen `aufbau-karte-<hash>.json` und `aufbau-stand-<repo>.json` löschen. Die Karte allein reicht nicht: Lief inzwischen ein Tick, endet der nächste Schritt früh und baut sie ohne Meldung nicht neu.
 - **Karte und Dateien außerhalb:** Änderungen nur an Dienstlisten, Compose-Dateien oder SQL außerhalb der Space-Repos bauen die Karte nicht neu. Wer sie sofort braucht, löscht `aufbau-karte-<hash>.json` und `aufbau-stand-<repo>.json`.
+- **Repos außerhalb der gewählten Spaces:** Der Schritt holt sie nicht. Sie stehen an ihrem letzten lokal bekannten Hauptzweig; die Karte kann dort zurückliegen, bis etwas anderes sie holt.
 - **Gelöschter Zweig:** Ein auf `origin` gelöschter Zweig wird weiter benutzt, solange der Checkout ihn unter `refs/remotes/origin/` kennt.
 - **Fehlender Zweig:** Er kann bis zu 30 Minuten lang ohne neues Holen gemeldet werden, auch wenn er inzwischen gepusht ist.
 - **Entfernen-Sperre:** Fehlen mehr als 20 % der bisherigen Dateien eines Space, wird nichts entfernt und der Prüfpunkt `aufbau_viele_dateien_fehlen` erscheint. Die Sperre löst sich nicht von selbst. War die Löschung echt, in `docs/selbstdoku/<space>.jsonl` jede Zeile löschen, deren Pfad (`kennung`) es am Bezugszweig nicht mehr gibt, und die Datei auf dem Zweig des Loops committen. Das gilt auch, wenn die Wurzel eines Space verlegt wurde.

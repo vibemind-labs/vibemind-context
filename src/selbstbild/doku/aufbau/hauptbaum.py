@@ -15,10 +15,10 @@ Neben dem Messbaum liegen im lokalen Ordner des Loops:
 - `hauptbaum-<hash>.json`        ihr Zustand
 - `hauptbaum-<hash>.geholt.json` letzter Holversuch (repo-relativer Pfad -> Zeit; eingestellter Zweig: `<pfad>:<zweig>`)
 
-Geholt und auf ihren Bezugszweig gestellt werden nur das aeussere Repo, die Repos der gewaehlten Spaces
-(`repos_der_wurzeln`) und die in `zweige` genannten; jedes andere Repo steht im Baum auf dem `HEAD` seines Checkouts. Ein
-Aufruf holt hoechstens `HOLEN_GESAMT_S` lang; was uebrig bleibt, behaelt seinen letzten bekannten Stand und kommt beim
-naechsten Mal zuerst.
+Geholt werden nur das aeussere Repo, die Repos der gewaehlten Spaces (`repos_der_wurzeln`) und die in `zweige`
+genannten; jedes andere Repo steht im Baum am Hauptzweig, wie sein Checkout ihn zuletzt kannte. Ein Aufruf holt
+hoechstens `HOLEN_GESAMT_S` lang; was uebrig bleibt, behaelt seinen letzten bekannten Stand und kommt beim naechsten Mal
+zuerst.
 
 Der echte Checkout wird nur gelesen und geholt (`git fetch origin <zweig> --no-tags`, je Zweig hoechstens alle 30
 Minuten): kein Auschecken, kein Bewegen eines Zweigs, kein Schreiben in den Arbeitsbaum. Welche Submodule es gibt,
@@ -173,10 +173,10 @@ def _alle_holen(auftraege: Mapping[str, tuple[Path, tuple[str, ...]]], stempel: 
 def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = run_mit_baumende,
                   zweige: Mapping[str, str] | None = None, spaces: Iterable[str] | None = None,
                   uhr: Callable[[], float] = time.monotonic) -> Hauptbaum:
-    """Hauptbaum bereitstellen: das aeussere Repo und die Repos der Spaces auf ihrem Hauptzweig (ohne `origin/HEAD`:
-    `HEAD`), die uebrigen auf dem `HEAD` ihres Checkouts. Scheitert das Holen oder reicht die Zeit nicht, gilt der letzte
-    bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die Vorgabe beendet bei Zeitueberschreitung den ganzen
-    Prozessbaum; `uhr` misst die Gesamtgrenze. `zweige` (geprueft wie `doku.aufbau.zweige`) und `spaces` ersetzen die
+    """Hauptbaum bereitstellen: jedes Repo auf seinem Hauptzweig (ohne `origin/HEAD`: `HEAD`). Geholt werden nur das
+    aeussere Repo, die Repos der Spaces und die eingestellten; fuer die uebrigen, und wenn das Holen scheitert oder die
+    Zeit nicht reicht, gilt der letzte bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die
+    Vorgabe beendet bei Zeitueberschreitung den ganzen Prozessbaum; `uhr` misst die Gesamtgrenze. `zweige` (geprueft wie `doku.aufbau.zweige`) und `spaces` ersetzen die
     Einstellung ganz; ein nicht konfigurierter Space zaehlt nicht. Wirft `MessbaumFehler`, auch wenn ein eingestellter
     Zweig oder sein Repo fehlt; der Baum bleibt dann, wie er war."""
     repo = Path(konfig.repo)
@@ -199,11 +199,11 @@ def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., An
     # sonst nur Hauptzweige, deren Zeiger auf einen vorhandenen Stand fuehrt
     bezug = {rel: f"origin/{name}" for rel, name in eingestellt.items()} | {
         rel: z for rel, c in checkouts.items()
-        if rel in umfang and rel not in eingestellt
+        if rel not in eingestellt
         and (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
     auftraege = {f"{rel}:{eingestellt[rel]}" if rel in eingestellt else rel:
                  (checkouts[rel], _hol_argumente(z.removeprefix("origin/"), eingestellt=rel in eingestellt))
-                 for rel, z in bezug.items()}
+                 for rel, z in bezug.items() if rel in umfang or rel in eingestellt}
     geholt = _alle_holen(auftraege, wurzel.with_name(f"{wurzel.name}.geholt.json"), hooks, jetzt, laufzeit,
                          uhr)
     ziele: dict[str, tuple[Path, str]] = {}

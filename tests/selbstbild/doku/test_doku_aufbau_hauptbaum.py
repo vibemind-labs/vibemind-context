@@ -420,8 +420,8 @@ def test_eingestellter_zweig_laesst_den_echten_checkout_unberuehrt(repos):
 
 @pytest.fixture
 def viele(repos: Repos, tmp_path: Path) -> Repos:
-    """Dazu `sub/innen` (im Space `a`), `fremd` (in keinem Space, ein Commit weiter als sein Hauptzweig) und eine
-    Gegenstelle fuer `aussen`."""
+    """Dazu `sub/innen` (im Space `a`), `fremd` (in keinem Space, auf einem Arbeitszweig einen Commit weiter als sein
+    Hauptzweig) und eine Gegenstelle fuer `aussen`."""
     innen = _neu(tmp_path / "q_innen", "i.py", "I = 1\n")
     _git(repos.sub, "submodule", "add", "-q", str(innen), "innen")
     _git(repos.sub, "commit", "-q", "-m", "innen")
@@ -429,6 +429,7 @@ def viele(repos: Repos, tmp_path: Path) -> Repos:
     _git(repos.aussen, "submodule", "add", "-q", str(fremd), "fremd")
     _git(repos.aussen, "commit", "-q", "-m", "fremd")
     _einrichten(repos.aussen / "fremd")
+    _git(repos.aussen / "fremd", "checkout", "-q", "-b", "arbeit")
     _commit(repos.aussen / "fremd", "lokal.py", "L = 1\n")
     _git(tmp_path, "clone", "-q", "--bare", str(repos.aussen), str(tmp_path / "aussen.git"))
     _git(repos.aussen, "remote", "add", "origin", str(tmp_path / "aussen.git"))
@@ -453,8 +454,26 @@ def test_geholt_werden_nur_aussen_und_die_repos_der_spaces(viele):
     laufzeit = Zaehler()
     hb = bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=laufzeit)
     assert sorted(_repo_von(viele, a) for a in laufzeit.aufrufe) == ["", "sub", "sub/innen"]
-    assert hb.quelle == {"": "hauptzweig", "sub": "hauptzweig", "sub/innen": "hauptzweig", "fremd": "head"}
-    assert hb.commits["fremd"] == _sha(viele.aussen / "fremd") and (hb.wurzel / "fremd" / "lokal.py").is_file()
+    assert hb.quelle == dict.fromkeys(("", "sub", "sub/innen", "fremd"), "hauptzweig")
+
+
+def test_nicht_geholtes_repo_steht_am_letzten_bekannten_hauptzweig(viele):
+    """Der Arbeitszweig des Betreibers kommt nicht in den Baum, und ein neuer Stand der Gegenstelle wird nicht geholt."""
+    fremd = viele.aussen / "fremd"
+    bekannt = _sha(fremd, "origin/main")
+    _commit(viele.aussen.parent / "q_fremd", "spaeter.py", "S = 1\n")
+    laufzeit = Zaehler()
+    hb = bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=laufzeit)
+    assert "fremd" not in [_repo_von(viele, a) for a in laufzeit.aufrufe] and "fremd" not in _stempel(viele)
+    assert hb.commits["fremd"] == bekannt == _sha(fremd, "origin/main") != _sha(fremd)
+    assert hb.quelle["fremd"] == "hauptzweig" and not (hb.wurzel / "fremd" / "lokal.py").exists()
+
+
+def test_nicht_geholtes_repo_ohne_bekannten_hauptzweig_bleibt_am_head(viele):
+    fremd = viele.aussen / "fremd"
+    _git(fremd, "remote", "set-head", "origin", "-d")
+    hb = bereitstellen(viele.konfig, jetzt=JETZT, laufzeit=Zaehler())
+    assert (hb.quelle["fremd"], hb.commits["fremd"]) == ("head", _sha(fremd))
 
 
 def test_eingestellter_zweig_wird_auch_ausserhalb_der_spaces_geholt(viele):
