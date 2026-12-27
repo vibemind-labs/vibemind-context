@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import subprocess
 from collections.abc import Iterator
@@ -41,6 +42,7 @@ class Modell:
     def __init__(self) -> None:
         self.prompts: list[str] = []
         self.antwort: str | None = None  # None: gueltige Antwort je nach Prompt
+        self.code = 0
 
     def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         assert "-p" in argv and argv[argv.index("--model") + 1] == "haiku"
@@ -49,7 +51,7 @@ class Modell:
         if "<<<STUFE" in kw["input"]:
             inhalt = {"kurz": "Teil des Systems.", "text": "Dieser Teil leistet etwas."}
         text = self.antwort if self.antwort is not None else json.dumps(inhalt)
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": text}), stderr="")
+        return subprocess.CompletedProcess(argv, self.code, stdout=json.dumps({"result": text}), stderr="")
 
     @property
     def dateien(self) -> list[str]:
@@ -367,8 +369,8 @@ def test_je_lauf_zaehlt_dateien_und_stufen(welt):
         k: "fertig" for k in ("bereich:a/kern", "bereich:a/rand", "space:a", "system")}
 
 
-def test_nur_echte_aufrufe_zaehlen_fuer_je_lauf(welt, monkeypatch):
-    """Eine Datei, die sich nicht lesen laesst, ist ein Fehlversuch, aber kein Modellaufruf."""
+def test_unlesbare_datei_haelt_die_anderen_nicht_auf(welt, monkeypatch):
+    """Weder Modellaufruf noch Fehlversuch; der naechste Schritt versucht sie wieder."""
     welt.aufbau(je_lauf_fenster=2)
     echt = lauf.karte.karte
 
@@ -379,9 +381,83 @@ def test_nur_echte_aufrufe_zaehlen_fuer_je_lauf(welt, monkeypatch):
 
     monkeypatch.setattr(lauf.karte, "karte", ohne_datei)
     erg = welt.schritt()
-    assert (erg.beschrieben, erg.offen, len(welt.modell.prompts)) == (2, 1, 2)
+    assert (erg.beschrieben, erg.offen, erg.abbruch, len(welt.modell.prompts)) == (2, 1, None, 2)
     e = welt.stand()["sub/kern/dienst.py"]
-    assert (e.zustand, e.fehlversuche, e.grund) == ("offen", 1, "fehler:FileNotFoundError")
+    assert (e.zustand, e.fehlversuche) == ("offen", 0)
+    assert any("sub/kern/dienst.py" in z and "FileNotFoundError" in z for z in welt.meldungen)
+    assert json.loads(lauf._merker_pfad(welt.konfig).read_text(encoding="utf-8"))["arbeit_uebrig"] is True
+
+
+def _zwei_geaenderte(welt: Welt) -> None:
+    """Alles beschrieben; danach zwei geaenderte Dateien und eine neue, die viel gerufen wird."""
+    welt.schritt(ABEND - timedelta(minutes=20))
+    _commit(welt.gegenstelle, "kern/klient.py", KLIENT.replace("return helfer()", "return neu()").replace(
+        "from kern.dienst import helfer", "from kern.aaa import neu"))
+    _commit(welt.gegenstelle, "rand/x.py", "def x():\n    return 3\n")
+    _commit(welt.gegenstelle, "kern/aaa.py", "def neu():\n    return 3\n")
+
+
+@pytest.mark.parametrize("grund", ["je_lauf", "zeit"])
+def test_geaenderte_datei_bleibt_geaendert_bis_sie_beschrieben_ist(welt, grund):
+    """Auch im naechsten Schritt: ausserhalb des Fensters und trotz erreichter Reserve."""
+    _zwei_geaenderte(welt)
+    morgen = TAG + timedelta(days=1)
+    welt.budget.heute = 550
+    zeiten = iter([0.0, 10.0]) if grund == "zeit" else iter([])
+    if grund == "je_lauf":
+        welt.aufbau(je_lauf=1)
+    erg = welt.schritt(morgen, uhr=lambda: next(zeiten, 999.0 if grund == "zeit" else 0.0))
+    assert (erg.beschrieben, erg.offen, erg.abbruch) == (1, 2, "zeit" if grund == "zeit" else None)
+    erg = welt.schritt(morgen + timedelta(minutes=5))
+    assert (erg.beschrieben, erg.offen) == (1, 1)
+    assert welt.modell.dateien[3:] == ["sub/kern/klient.py", "sub/rand/x.py"]
+    assert welt.zustaende()["kern/aaa.py"] == "offen"  # Erstlauf: wartet weiter auf das Fenster
+
+
+def test_geaenderte_datei_kommt_auch_spaeter_vor_dem_erstlauf(welt):
+    _zwei_geaenderte(welt)
+    welt.aufbau(je_lauf_fenster=1)
+    for _ in range(3):
+        assert welt.schritt().beschrieben == 1
+    assert welt.modell.dateien[3:] == ["sub/kern/klient.py", "sub/rand/x.py", "sub/kern/aaa.py"]
+
+
+def test_stoerung_des_werkzeugs_ist_kein_fehlversuch(welt):
+    welt.modell.code = 1
+    for n in (1, 2, 3):
+        erg = welt.schritt()
+        assert (erg.beschrieben, erg.offen, erg.abbruch) == (0, 3, "aufruf:exit:1")
+        assert len(welt.modell.prompts) == n  # genau ein Versuch je Schritt
+    assert {(e.zustand, e.fehlversuche) for e in welt.stand().values()} == {("offen", 0)}
+    welt.modell.code = 0
+    assert welt.schritt().beschrieben == 3
+
+
+def test_stoerung_mitten_im_lauf_behaelt_das_fertige(welt):
+    echt = welt.modell.__call__
+
+    def ab_dem_zweiten(argv: list[str], **kw: Any) -> Any:
+        if welt.modell.prompts:
+            welt.modell.prompts.append(kw["input"])
+            raise FileNotFoundError("claude")
+        return echt(argv, **kw)
+
+    erg = schritt(welt.konfig, jetzt=ABEND, laufzeit=ab_dem_zweiten, budget=welt.budget)
+    assert (erg.beschrieben, erg.offen, erg.abbruch) == (1, 2, "aufruf:nicht_gefunden")
+    assert erg.commit == _sha(welt.aussen) and len(welt.modell.prompts) == 2
+
+
+def test_stoerung_bei_einer_stufe_ist_kein_fehlversuch(welt):
+    echt = welt.modell.__call__
+
+    def stufen_gestoert(argv: list[str], **kw: Any) -> Any:
+        welt.modell.code = int("<<<STUFE" in kw["input"])
+        return echt(argv, **kw)
+
+    for n in (1, 2, 3):
+        erg = schritt(welt.konfig, jetzt=ABEND + timedelta(minutes=n), laufzeit=stufen_gestoert, budget=welt.budget)
+        assert (erg.stufen, erg.abbruch, len(welt.modell.prompts)) == (0, "aufruf:exit:1", 3 + n)
+    assert all(e.fehlversuche == 0 for e in welt.stand("_stufen").values())
 
 
 def test_zeitgrenze_beendet_die_aufrufe(welt):
@@ -510,17 +586,48 @@ def test_geaenderter_stand_beendet_den_fruehen_ausstieg(welt, leser):
 
 # ---------- Commit ----------
 
-def test_abbruch_kopf_schreibt_nichts_und_kauft_nicht_neu(welt):
-    _git(welt.aussen, "checkout", "-q", "--detach")
+@pytest.mark.parametrize("lage", ["detached", "falscher_zweig"])
+def test_abbruch_kopf_vor_dem_ersten_aufruf(welt, lage):
+    if lage == "detached":
+        _git(welt.aussen, "checkout", "-q", "--detach")
+    else:
+        welt.konfig = dataclasses.replace(welt.konfig, zweig="anderer")
     kopf = _sha(welt.aussen)
-    erg = welt.schritt()
+    assert welt.schritt() == AufbauErgebnis(0, 0, 0, 0, "kopf", None)
+    assert welt.modell.prompts == [] and welt.budget.heute == 0
+    assert _sha(welt.aussen) == kopf and not (welt.aussen / "docs").exists() and welt.status() == ""
+
+
+def _beim_ersten_aufruf(welt: Welt, tat: Any) -> Any:
+    def laufzeit(argv: list[str], **kw: Any) -> Any:
+        if not welt.modell.prompts:
+            tat()
+        return welt.modell(argv, **kw)
+
+    return laufzeit
+
+
+def test_kopf_wechselt_waehrend_des_schritts(welt):
+    """Die Pruefung direkt vor dem Schreiben bleibt; die bezahlten Antworten kommen aus dem Speicher zurueck."""
+    kopf = _sha(welt.aussen)
+    erg = schritt(welt.konfig, jetzt=ABEND, budget=welt.budget, laufzeit=_beim_ersten_aufruf(
+        welt, lambda: _git(welt.aussen, "checkout", "-q", "--detach")))
     assert (erg.beschrieben, erg.abbruch, erg.commit) == (3, "kopf", None)
     assert _sha(welt.aussen) == kopf and not (welt.aussen / "docs").exists() and welt.status() == ""
     anzahl = len(welt.modell.prompts)
     _git(welt.aussen, "checkout", "-q", "main")
-    erg = welt.schritt(TAG + timedelta(days=1))  # bezahlte Antworten kommen auch ausserhalb des Fensters zurueck
+    erg = welt.schritt(TAG + timedelta(days=1))  # auch ausserhalb des Fensters
     assert (erg.beschrieben, erg.aus_speicher, erg.stufen, erg.abbruch) == (0, 3, 4, None)
     assert erg.commit is not None and len(welt.modell.prompts) == anzahl
+
+
+def test_stand_aendert_sich_waehrend_des_schritts(welt):
+    welt.schritt(TAG)
+    datei, kopf = welt.aussen / STAND_A, _sha(welt.aussen)
+    erg = schritt(welt.konfig, jetzt=ABEND, budget=welt.budget, laufzeit=_beim_ersten_aufruf(
+        welt, lambda: datei.write_bytes(b"{}\n")))
+    assert (erg.beschrieben, erg.abbruch, erg.commit) == (3, "stand_fremd", None)
+    assert datei.read_bytes() == b"{}\n" and _sha(welt.aussen) == kopf
 
 
 @pytest.mark.parametrize("committet", [True, False])
@@ -532,7 +639,7 @@ def test_abbruch_stand_fremd_schreibt_nichts(welt, committet):
     datei.write_bytes(b'{"kennung": "sub/rand/x.py", "zustand": "offen"}\n')
     vorher, kopf, status = datei.read_bytes(), _sha(welt.aussen), welt.status()
     erg = welt.schritt()
-    assert (erg.abbruch, erg.commit) == ("stand_fremd", None)
+    assert (erg.abbruch, erg.commit) == ("stand_fremd", None) and welt.modell.prompts == []
     assert datei.read_bytes() == vorher and _sha(welt.aussen) == kopf and welt.status() == status
 
 
@@ -584,6 +691,90 @@ def test_unbestaetigter_commit_wird_nicht_zurueckgedreht(welt, monkeypatch):
     erg = welt.schritt()
     assert (erg.abbruch, erg.commit) == ("commit", _sha(welt.aussen))
     assert welt.status() == "" and set(welt.zustaende().values()) == {"fertig"}
+
+
+def _absturz(welt: Welt, monkeypatch: pytest.MonkeyPatch, *, gestaged: bool = False) -> int:
+    """Ein Schritt, der zwischen Schreiben und Commit stirbt: Marke und geschriebene Dateien bleiben liegen. Rueckgabe:
+    Zahl der Modellaufrufe bis dahin."""
+    liegen: dict[Path, bytes] = {}
+    schreibt = lauf._schreibt_pfad(welt.konfig)
+
+    def stirbt(repo: Path, dateien: list[str], *_: Any, **__: Any) -> Any:
+        assert not lauf._merker_pfad(welt.konfig).exists()  # kein alter Merker, der das Heilen ueberspringt
+        assert set(json.loads(schreibt.read_text(encoding="utf-8"))) == set(dateien)
+        liegen.update({p: p.read_bytes() for p in (schreibt, *(repo / d for d in dateien))})
+        raise umschreiben.GitFehler("Strom weg")
+
+    with monkeypatch.context() as m:
+        m.setattr(umschreiben, "committen", stirbt)
+        assert welt.schritt(ABEND).abbruch == "commit"
+    assert not schreibt.exists() and welt.status() == ""  # zurueckgesetzt: keine Marke
+    for pfad, daten in liegen.items():
+        pfad.parent.mkdir(parents=True, exist_ok=True)
+        pfad.write_bytes(daten)
+    if gestaged:
+        _git(welt.aussen, "add", "docs/selbstdoku")
+    lauf._merker_pfad(welt.konfig).unlink()
+    assert STAND_A in welt.status()
+    return len(welt.modell.prompts)
+
+
+@pytest.mark.parametrize("gestaged", [True, False])
+@pytest.mark.parametrize("zuvor", [True, False])
+def test_absturz_vor_dem_commit_heilt_sich(welt, monkeypatch, zuvor, gestaged):
+    if zuvor:
+        welt.schritt(TAG)
+    anzahl = _absturz(welt, monkeypatch, gestaged=gestaged)
+    erg = welt.schritt(TAG + timedelta(days=1))
+    assert (erg.beschrieben, erg.aus_speicher, erg.stufen, erg.offen, erg.abbruch) == (0, 3, 4, 0, None)
+    assert erg.commit == _sha(welt.aussen) and len(welt.modell.prompts) == anzahl
+    assert welt.status() == "" and not lauf._schreibt_pfad(welt.konfig).exists()
+
+
+def test_absturz_danach_von_hand_geaendert_ist_fremd(welt, monkeypatch):
+    welt.schritt(TAG)
+    anzahl, kopf = _absturz(welt, monkeypatch), _sha(welt.aussen)
+    datei = welt.aussen / STAND_A
+    datei.write_bytes(datei.read_bytes() + b"{}\n")
+    vorher = datei.read_bytes()
+    for _ in range(2):
+        erg = welt.schritt()
+        assert (erg.abbruch, erg.commit) == ("stand_fremd", None)
+    assert datei.read_bytes() == vorher and _sha(welt.aussen) == kopf and len(welt.modell.prompts) == anzahl
+
+
+def test_absturz_bei_falschem_kopf_wartet(welt, monkeypatch):
+    """Auf einem fremden Kopf fasst der Schritt nichts an; geheilt wird, sobald er stimmt."""
+    _absturz(welt, monkeypatch)
+    _git(welt.aussen, "checkout", "-q", "--detach")
+    vorher = welt.status()
+    assert welt.schritt().abbruch == "kopf"
+    assert welt.status() == vorher and lauf._schreibt_pfad(welt.konfig).exists()
+    _git(welt.aussen, "checkout", "-q", "main")
+    assert welt.schritt().abbruch is None and welt.status() == ""
+
+
+def test_marke_fasst_nichts_ausserhalb_des_stands_an(welt):
+    fremd = welt.aussen / "README.md"
+    fremd.write_bytes(b"von Hand\n")
+    schreibt = lauf._schreibt_pfad(welt.konfig)
+    schreibt.parent.mkdir(parents=True, exist_ok=True)
+    summe = hashlib.sha256(b"von Hand\n").hexdigest()
+    schreibt.write_text(json.dumps({"README.md": summe, "docs/selbstdoku/../../README.md": summe}), encoding="utf-8")
+    assert welt.schritt().abbruch is None
+    assert fremd.read_bytes() == b"von Hand\n" and not schreibt.exists()
+
+
+def test_gesperrter_index_loescht_keine_committete_datei(welt, monkeypatch):
+    """Scheitert das Zuruecksetzen, bleiben Datei und Marke fuer den naechsten Schritt."""
+    welt.schritt(TAG)
+    anzahl = _absturz(welt, monkeypatch)
+    sperre = welt.aussen / ".git" / "index.lock"
+    sperre.touch()
+    assert welt.schritt().abbruch == "stand_fremd"
+    assert (welt.aussen / STAND_A).is_file() and lauf._schreibt_pfad(welt.konfig).exists()
+    sperre.unlink()
+    assert welt.schritt().abbruch is None and welt.status() == "" and len(welt.modell.prompts) == anzahl
 
 
 def test_commit_nimmt_nur_den_stand_mit(welt):

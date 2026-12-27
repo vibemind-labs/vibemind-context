@@ -1,19 +1,28 @@
 """Der Aufbau-Schritt als Ganzes: ein Aufruf von `schritt` beschreibt, was offen ist, und committet den Stand.
 
-Ablauf: Hauptbaum bereitstellen, Dateien der Spaces mit dem Stand im Repo abgleichen, Karte, Dateien beschreiben, Stufen
-schreiben, Seiten ablegen, Stand committen. Der Aufrufer haelt die Sperre des Loops (`tick.tick`, `aufbau --einmal`).
+Ablauf: Kopf und Stand-Dateien des Repos pruefen, Hauptbaum bereitstellen, Dateien der Spaces mit dem Stand im Repo
+abgleichen, Karte, Dateien beschreiben, Stufen schreiben, Seiten ablegen, Stand committen.
+Der Aufrufer haelt die Sperre des Loops (`tick.tick`, `aufbau --einmal`).
 
 Wann ein Modellaufruf erlaubt ist:
-- eine geaenderte Datei (`Abgleich.war_fertig`) und eine faellige Stufe: zu jeder Tageszeit
+- eine geaenderte Datei (offen und mit Kurzfassung, bis sie neu beschrieben ist) und eine faellige Stufe: zu jeder
+  Tageszeit
 - jede andere offene Datei (Erstlauf): nur im Fenster und nur, solange mehr als `reserve` Aufrufe des Tages uebrig sind
 - insgesamt hoechstens `je_lauf` (im Fenster `je_lauf_fenster`) Aufrufe, keiner mehr nach `ZEITGRENZE_S`
 Antworten aus dem Speicher kosten nichts; fuer sie gilt nur die Zeitgrenze.
 
+Nur eine unbrauchbare Antwort (`ungueltig:…`, `unsauber:…`) ist ein Fehlversuch der Datei oder Stufe. Jede andere
+Stoerung (claude fehlt, Exit-Code, Zeitueberschreitung …) beendet die Aufrufe dieses Schritts, ohne etwas zu zaehlen.
+
 Lokal liegt `aufbau-stand-<repo>.json`: Commits, Einstellungen und Stand-Dateien des letzten Schritts und ob Arbeit
 uebrig war. Passt alles, endet der naechste Schritt, ohne eine Datei des Space zu lesen.
 
-`AufbauErgebnis.abbruch` nennt den ersten Grund: `kein_space`, `hauptbaum:<grund>`, `budget`, `budget:<grund>`, `zeit`,
-`kopf`, `stand_fremd`, `commit` oder `fehler:<Typ>`. Nach `budget…` und `zeit` wird der Rest trotzdem gespeichert.
+Zwischen Schreiben und Commit liegt lokal `aufbau-schreibt-<repo>.json` (Pfad -> sha256 des neuen Inhalts). Findet ein
+Schritt die Marke vor, ist der vorige dazwischen abgestuerzt: was genau so daliegt, setzt er auf den committeten Inhalt.
+
+`AufbauErgebnis.abbruch` nennt den ersten Grund: `kein_space`, `kopf`, `stand_fremd`, `hauptbaum:<grund>`, `budget`,
+`budget:<grund>`, `aufruf:<grund>`, `zeit`, `commit` oder `fehler:<Typ>`. Nach `budget…`, `aufruf…` und `zeit` wird
+gespeichert und committet, was fertig ist.
 """
 
 from __future__ import annotations
@@ -51,6 +60,7 @@ ZEITGRENZE_S = 240
 MAX_FEHLVERSUCHE = 3
 MAX_LISTE = 40  # so viele Zeilen je Aufrufliste im Prompt
 MAX_GRUND = 160
+FEHLVERSUCH = ("ungueltig:", "unsauber:")  # nur diese Gruende liegen an der Datei oder Stufe selbst
 STUFEN = "_stufen"  # Kennung der Stand-Datei der Stufen
 _COMMIT_IM_HINWEIS = re.compile(r" [0-9a-f]{7}(?=(?:, unvollständig)?$)")
 
@@ -243,6 +253,65 @@ def _nichts_zu_tun(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, fenster:
     return wartend
 
 
+# ---------- Stand-Dateien im Repo ----------
+
+def _schreibt_pfad(konfig: Konfig) -> Path:
+    return lokaler_ordner(konfig) / f"aufbau-schreibt-{repo_schluessel(konfig.repo)}.json"
+
+
+def _zuruecksetzen(repo: Path, summen: Mapping[str, str], melden: Melden) -> bool:
+    """Jeden Pfad, dessen Inhalt noch genau die genannte sha256 hat, auf seinen Inhalt in HEAD bringen (dort unbekannte
+    loeschen). Alles andere gehoert jemand anderem und bleibt. False, wenn das bei einem Pfad gescheitert ist."""
+    geklappt = True
+    for rel, summe in summen.items():
+        try:
+            daten = _bytes(repo / rel)
+            if daten is None or hashlib.sha256(daten).hexdigest() != summe:
+                continue
+            if umschreiben._git(repo, "ls-tree", "--name-only", "HEAD", "--", rel).text.strip():
+                umschreiben._git(repo, "checkout", "-q", "HEAD", "--", rel)
+            else:
+                umschreiben._git(repo, "rm", "--cached", "-q", "--ignore-unmatch", "--", rel)
+                (repo / rel).unlink()
+        except (OSError, umschreiben.GitFehler) as fehler:
+            geklappt = False
+            melden(f"Aufbau: {rel} nicht zurückgesetzt ({type(fehler).__name__})")
+    return geklappt
+
+
+def _absturz_heilen(konfig: Konfig, melden: Melden) -> None:
+    """Reste eines Schritts, der zwischen Schreiben und Commit abgestuerzt ist, zuruecksetzen; die Marke geht erst weg,
+    wenn das geklappt hat."""
+    marke = _schreibt_pfad(konfig)
+    try:
+        roh = json.loads(marke.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except ValueError:
+        roh = None
+    # nur Pfade im Stand-Ordner: die Marke darf nie eine andere Datei des Repos treffen
+    summen = {rel: summe for rel, summe in roh.items() if rel.startswith(f"{speicher.STAND_ORDNER}/")
+              and ".." not in rel.split("/") and isinstance(summe, str)} if isinstance(roh, dict) else {}
+    melden("Aufbau: der vorige Schritt endete vor dem Commit – seine Stand-Dateien werden zurückgesetzt")
+    if _zuruecksetzen(konfig.repo, summen, melden):
+        marke.unlink(missing_ok=True)
+
+
+def _hindernis(konfig: Konfig, pfade: Sequence[str], melden: Melden, *, heilen: bool = False) -> str | None:
+    """`kopf` oder `stand_fremd`, wenn der Schritt hier nicht schreiben und committen darf."""
+    grund = kopf_pruefen(konfig.repo, konfig.zweig)
+    if grund is not None:
+        melden(f"Aufbau: {grund} – Stand wird nicht geschrieben")
+        return "kopf"
+    if heilen:
+        _absturz_heilen(konfig, melden)
+    fremd = umschreiben.fremde_aenderungen(konfig.repo, pfade)
+    if fremd:
+        melden(f"Aufbau: nicht committete Änderung an {', '.join(fremd)} – Stand wird nicht geschrieben")
+        return "stand_fremd"
+    return None
+
+
 # ---------- Der Schritt ----------
 
 class _Schritt:
@@ -255,7 +324,7 @@ class _Schritt:
         self.fenster = im_fenster(e, jetzt)
         self.hoechstens = e.je_lauf_fenster if self.fenster else e.je_lauf
         self.aufrufe = 0
-        self.gesperrt = False  # das Budget erlaubt in diesem Schritt nichts mehr
+        self.gesperrt = False  # kein Aufruf mehr in diesem Schritt (Budget oder Werkzeug)
         self.beschrieben = self.aus_speicher = self.n_stufen = 0
         self.abbruch: str | None = None
         self.commit: str | None = None
@@ -263,7 +332,8 @@ class _Schritt:
         self.dateien: dict[str, dict[str, Eintrag]] = {}
         self.bereich: dict[str, str] = {}
         self.einheit: dict[str, Einheit] = {}  # heutige Dateien, die beschrieben werden
-        self.war_fertig: set[str] = set()
+        self.geaendert: set[str] = set()  # heutige offene Dateien, die schon einmal beschrieben waren
+        self.unlesbar = False
         self.stufen_stand = self._laden(STUFEN)
 
     # ----- Zahlen und Grenzen -----
@@ -305,12 +375,12 @@ class _Schritt:
         return self._laufzeit(*args, **kwargs)
 
     def angenommen(self, grund: str) -> bool:
-        """False, wenn das Budget die Anfrage abgelehnt hat: Abbruch, aber kein Fehlversuch."""
-        if grund.startswith("budget:"):
-            self.gesperrt = True
-            self.abbrechen("budget")
-            return False
-        return True
+        """False, wenn die Anfrage am Budget oder am Werkzeug gescheitert ist: Abbruch, aber kein Fehlversuch."""
+        if grund == "ok" or grund.startswith(FEHLVERSUCH):
+            return True
+        self.gesperrt = True
+        self.abbrechen("budget" if grund.startswith("budget:") else f"aufruf:{grund}")
+        return False
 
     # ----- Einlesen -----
 
@@ -327,8 +397,9 @@ class _Schritt:
             heute = einheiten(self.hb.wurzel, space, wurzel, self.e, ausschluss_namen=self.konfig.ausschluss_namen,
                               ausschluss_pfade=self.konfig.ausschluss_pfade)
             abgleich = speicher.abgleichen(stand, heute, baum_leer=not heute)
-            self.war_fertig |= abgleich.war_fertig
             self.einheit.update({x.rel: x for x in heute if x.ausnahme is None})
+            self.geaendert |= {rel for rel in abgleich.offen if rel in self.einheit
+                               and (stand[rel].kurz or rel in abgleich.war_fertig)}
             self.bereich.update(_bereiche(stand, heute, wurzel))
             if abgleich.pruefpunkt is not None and bisher:
                 fehlend = len(bisher - {x.rel for x in heute})
@@ -344,15 +415,24 @@ class _Schritt:
         stand_von = {rel: stand for stand in self.dateien.values() for rel in stand}
         # ein offener Eintrag ohne heutige Datei (Entfernen-Sperre) wird uebergangen
         offen = [rel for rel in self.offene() if rel in self.einheit]
-        for rel in baum.ordnen(offen, self.war_fertig, aufrufe.eingehend):
+        for rel in baum.ordnen(offen, self.geaendert, aufrufe.eingehend):
             einheit = self.einheit[rel]
             merkmal = speicher.schluessel("datei", einheit.fingerabdruck or "")
-            if merkmal not in bekannt and not self.darf_rufen(erstlauf=rel not in self.war_fertig):
+            if merkmal not in bekannt and not self.darf_rufen(erstlauf=rel not in self.geaendert):
                 continue
             if self.zeit_vorbei():
                 return
             alt = stand_von[rel][rel]
-            kurz, grund, aus_speicher = self._datei(einheit, alt.kurz, aufrufe)
+            try:
+                inhalt = (self.hb.wurzel / rel).read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError) as fehler:  # kein Aufruf, kein Fehlversuch: naechster Schritt
+                self.unlesbar = True
+                self.melden(f"Aufbau: {rel} nicht lesbar ({type(fehler).__name__})")
+                continue
+            kurz, grund, aus_speicher = beschreiber.beschreiben(
+                einheit, inhalt, self.konfig, self.e, ruft=aufrufe.ruft(rel), wird_gerufen=aufrufe.wird_gerufen(rel),
+                symbol_zeilen=aufrufe.symbol_zeilen.get(rel, ()), kurz_alt=alt.kurz, laufzeit=self.laufzeit,
+                budget=self.budget, jetzt=self.jetzt)
             if not self.angenommen(grund):
                 continue
             if kurz is None:
@@ -363,16 +443,6 @@ class _Schritt:
             self.beschrieben += not aus_speicher
             stand_von[rel][rel] = Eintrag("fertig", einheit.fingerabdruck, kurz, self.lauf,
                                           self.hb.commits[_repo_der_datei(self.hb.commits, rel)])
-
-    def _datei(self, einheit: Einheit, kurz_alt: str | None, aufrufe: _Aufrufe) -> tuple[str | None, str, bool]:
-        try:
-            inhalt = (self.hb.wurzel / einheit.rel).read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError) as fehler:
-            return None, f"fehler:{type(fehler).__name__}", False
-        return beschreiber.beschreiben(
-            einheit, inhalt, self.konfig, self.e, ruft=aufrufe.ruft(einheit.rel),
-            wird_gerufen=aufrufe.wird_gerufen(einheit.rel), symbol_zeilen=aufrufe.symbol_zeilen.get(einheit.rel, ()),
-            kurz_alt=kurz_alt, laufzeit=self.laufzeit, budget=self.budget, jetzt=self.jetzt)
 
     # ----- Stufen -----
 
@@ -436,15 +506,9 @@ class _Schritt:
 
     def committen(self) -> None:
         """Die geaenderten Stand-Dateien schreiben und genau sie committen; bei jedem Fehler bleibt nichts liegen."""
-        grund = kopf_pruefen(self.konfig.repo, self.konfig.zweig)
-        if grund is not None:
-            self.melden(f"Aufbau: {grund} – Stand nicht geschrieben")
-            self.abbrechen("kopf")
-            return
-        fremd = umschreiben.fremde_aenderungen(self.konfig.repo, list(self.alt))
-        if fremd:
-            self.melden(f"Aufbau: nicht committete Änderung an {', '.join(fremd)} – Stand nicht geschrieben")
-            self.abbrechen("stand_fremd")
+        hindernis = _hindernis(self.konfig, list(self.alt), self.melden)  # seit dem Beginn des Schritts neu?
+        if hindernis is not None:
+            self.abbrechen(hindernis)
             return
         neu = {_stand_rel(k): speicher.stand_text(x) for k, x in ((STUFEN, self.stufen_stand), *self.dateien.items())}
         # ein Checkout mit `core.autocrlf` hat CRLF, der committete Inhalt ist trotzdem derselbe
@@ -452,49 +516,33 @@ class _Schritt:
                      if text.encode("utf-8") != (self.alt[rel] or b"").replace(b"\r\n", b"\n")}
         if not geaendert:
             return
-        geschrieben: dict[str, bytes] = {}
+        summen = {rel: hashlib.sha256(text.encode("utf-8")).hexdigest() for rel, text in geaendert.items()}
+        marke = _schreibt_pfad(self.konfig)
         try:
+            _atomar(marke, json.dumps(summen, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
             for rel, text in geaendert.items():
                 umschreiben.schreiben(self.konfig.repo, rel, text, erwartet_alt=self.alt[rel] or b"")
-                geschrieben[rel] = text.encode("utf-8")
             self.commit = umschreiben.committen(
                 self.konfig.repo, list(geaendert),
                 f"docs(selbstdoku): {self.beschrieben + self.aus_speicher} Dateien beschrieben, "
-                f"{len(self.offene())} offen",
-                erwartet={rel: hashlib.sha256(daten).hexdigest() for rel, daten in geschrieben.items()})
+                f"{len(self.offene())} offen", erwartet=summen)
         except BaseException as fehler:
-            self._zuruecksetzen(geschrieben)
+            if _zuruecksetzen(self.konfig.repo, summen, self.melden):
+                marke.unlink(missing_ok=True)
             if not isinstance(fehler, Exception):
                 raise
             if isinstance(fehler, umschreiben.CommitUnbestaetigt) and fehler.dateien_ok:
                 self.commit = fehler.sha
             self.melden(f"Aufbau: Commit gescheitert ({karte._grund(fehler)}) – Stand auf dem committeten Inhalt")
             self.abbrechen("commit")
-
-    def _zuruecksetzen(self, geschrieben: Mapping[str, bytes]) -> None:
-        """Geschriebene Dateien auf ihren Inhalt in HEAD bringen (dort unbekannte loeschen). Was inzwischen jemand
-        anderes geaendert hat, bleibt."""
-        repo = self.konfig.repo
-        for rel, neu in geschrieben.items():
-            pfad = repo / rel
-            try:
-                if _bytes(pfad) not in (neu, None):
-                    self.melden(f"Aufbau: {rel} inzwischen fremd geändert – bleibt")
-                    continue
-                if umschreiben._git(repo, "checkout", "-q", "HEAD", "--", rel, pruefen=False).code == 0:
-                    continue
-                umschreiben._git(repo, "restore", "--staged", "--", rel, pruefen=False)
-                alt = self.alt[rel]
-                if alt is None:
-                    pfad.unlink(missing_ok=True)
-                else:
-                    pfad.write_bytes(alt)
-            except (OSError, umschreiben.GitFehler) as fehler:
-                self.melden(f"Aufbau: {rel} nicht zurückgesetzt ({type(fehler).__name__})")
+        else:
+            marke.unlink(missing_ok=True)
 
     # ----- Ablauf -----
 
     def laufen(self) -> None:
+        # ab hier gilt der alte Merker nicht mehr: nach einem Absturz soll der naechste Schritt nicht frueh aussteigen
+        _merker_pfad(self.konfig).unlink(missing_ok=True)
         self.abgleichen()
         graph, hinweis = karte.karte(self.konfig, self.e, self.hb, melden=self.melden)
         aufrufe = _Aufrufe(graph)
@@ -507,7 +555,7 @@ class _Schritt:
 
     def _merken(self) -> None:
         offen = self.offene()
-        uebrig = (self.abbruch is not None or any(rel in self.war_fertig for rel in offen)
+        uebrig = (self.abbruch is not None or self.unlesbar or any(rel in self.geaendert for rel in offen)
                   or any(self.faellig(s) for s in self.stufen()))
         _atomar(_merker_pfad(self.konfig), json.dumps(
             {**_merker_kopf(self.konfig, self.e, self.hb), "arbeit_uebrig": uebrig, "wartend": len(offen)},
@@ -554,6 +602,9 @@ def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = s
         e = dataclasses.replace(e, spaces=tuple(s for s in dict.fromkeys(e.spaces) if s in konfig.spaces))
         if not e.spaces:
             return AufbauErgebnis(0, 0, 0, 0, "kein_space", None)
+        hindernis = _hindernis(konfig, [_stand_rel(k) for k in (*e.spaces, STUFEN)], melden, heilen=True)
+        if hindernis is not None:  # was nicht gespeichert werden kann, wird auch nicht gekauft
+            return AufbauErgebnis(0, 0, 0, _offen_im_stand(konfig, e), hindernis, None)
         try:
             hb = hauptbaum.bereitstellen(konfig, jetzt=jetzt)
         except (messbaum.MessbaumFehler, OSError) as fehler:
