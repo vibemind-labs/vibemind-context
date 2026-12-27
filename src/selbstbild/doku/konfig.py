@@ -73,6 +73,7 @@ class Konfig:
     rowboat_seiten_aktiv: bool = False
     rowboat_seiten_je_lauf: int = 3
     erstbefuellung: dict[str, Any] = field(default_factory=lambda: {"aktiv": False})
+    aufbau: dict[str, Any] = field(default_factory=dict)  # Selbstdoku Stufe 1: Vorgaben in `aufbau.einstellung`
 
 
 def _pfad(wert: str) -> Path:
@@ -169,6 +170,8 @@ def _aussen(roh: dict[str, Any]) -> dict[str, Any]:
     erst.setdefault("aktiv", False)
     _erstbefuellung_pruefen(erst)
     aus["erstbefuellung"] = erst
+    aus["aufbau"] = _zuordnung(roh, "aufbau", {})
+    _aufbau_pruefen(aus["aufbau"])
     return aus
 
 
@@ -191,6 +194,41 @@ def _erstbefuellung_pruefen(erst: dict[str, Any]) -> None:
         raise KonfigFehler("erstbefuellung.agent muss ein Agentenname sein")
 
 
+AUFBAU_SCHLUESSEL = frozenset({
+    "aktiv", "spaces", "agent", "modell", "von", "bis", "je_lauf", "je_lauf_fenster", "reserve", "endungen",
+    "ausschluss", "max_zeichen", "karte",
+})
+AUFBAU_KARTEN = ("hauptzweig", "loop")
+
+
+def _aufbau_pruefen(aufbau: dict[str, Any]) -> None:
+    """Selbstdoku Stufe 1: Schluessel und Werte des Abschnitts `aufbau`; `von`/`bis` wie bei der Erstbefuellung,
+    `karte` aus `AUFBAU_KARTEN`. Fehlende Schluessel: Vorgaben in `aufbau.einstellung`."""
+    unbekannt = sorted(map(str, set(aufbau) - AUFBAU_SCHLUESSEL))
+    if unbekannt:
+        raise KonfigFehler(f"aufbau: unbekannte Schluessel {', '.join(unbekannt)}")
+    benannt = {f"aufbau.{k}": v for k, v in aufbau.items()}  # Meldungen nennen den vollen Schluessel
+    _wahrheit(benannt, "aufbau.aktiv", False)
+    for k in ("je_lauf", "je_lauf_fenster", "reserve", "max_zeichen"):
+        _ganzzahl(benannt, f"aufbau.{k}", 1)
+    for k in ("spaces", "endungen", "ausschluss"):
+        wert = aufbau.get(k, [])
+        if not isinstance(wert, list) or not all(isinstance(x, str) and x.strip() for x in wert):
+            raise KonfigFehler(f"aufbau.{k} muss eine Liste nicht leerer Zeichenketten sein")
+    if not all(x.startswith(".") for x in aufbau.get("endungen", [])):
+        raise KonfigFehler("aufbau.endungen: jede Endung beginnt mit einem Punkt")
+    for k in ("agent", "modell"):
+        if k in aufbau and not (isinstance(aufbau[k], str) and aufbau[k].strip()):
+            raise KonfigFehler(f"aufbau.{k} muss ein Name sein")
+    for k in ("von", "bis"):
+        if k in aufbau and not (isinstance(aufbau[k], str) and _UHRZEIT.match(aufbau[k])):
+            raise KonfigFehler(f"aufbau.{k} muss eine Uhrzeit HH:MM sein")
+    if aufbau.get("von", "22:00") == aufbau.get("bis", "00:00"):
+        raise KonfigFehler("aufbau: von und bis duerfen nicht gleich sein")
+    if aufbau.get("karte", "hauptzweig") not in AUFBAU_KARTEN:
+        raise KonfigFehler(f"aufbau.karte muss {' oder '.join(AUFBAU_KARTEN)} sein")
+
+
 # Schluessel des Abschnitts `doku:` (alle der alten config/doku_loop.yaml plus die der Stufe 4)
 DOKU_SCHLUESSEL = frozenset({
     "spaces", "ausschluss_namen", "ausschluss_pfade", "ketten_md", "weitere_doku", "compose_live", "sql_wurzeln",
@@ -198,7 +236,7 @@ DOKU_SCHLUESSEL = frozenset({
     "judge_modell", "claude_bin", "rowboat_notizen_aktiv", "rowboat_wissen", "rowboat_notizen", "rowboat_urteile",
     "tick_deadline_min", "waechter_max_alter_min",
     "budget_modul", "torwaechter", "doku_ziele", "doku_nur_lesen", "ereignisse", "space_dokumente",
-    "rowboat_seiten_aktiv", "rowboat_seiten_je_lauf", "erstbefuellung",
+    "rowboat_seiten_aktiv", "rowboat_seiten_je_lauf", "erstbefuellung", "aufbau",
 })
 
 

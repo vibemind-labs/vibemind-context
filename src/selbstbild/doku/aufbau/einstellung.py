@@ -1,0 +1,66 @@
+"""Einstellung des Aufbau-Schritts: Abschnitt `doku.aufbau` der Regeldatei mit den Vorgaben (Selbstdoku Stufe 1)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, time
+
+from .. import erstbefuellung
+from ..konfig import Konfig
+
+__all__ = ["AufbauEinstellung", "einstellung", "im_fenster"]
+
+AGENT_VORGABE = "doku-beschreiber"
+MODELL_VORGABE = "haiku"
+VON_VORGABE = "22:00"
+BIS_VORGABE = "00:00"
+JE_LAUF_VORGABE = 10
+JE_LAUF_FENSTER_VORGABE = 20
+RESERVE_VORGABE = 100
+ENDUNGEN_VORGABE = (".py", ".ts", ".tsx", ".js", ".sql", ".ps1", ".sh")
+AUSSCHLUSS_VORGABE = ("*seed*", "*fixture*", "*dump*", "*beispiel-daten*")
+MAX_ZEICHEN_VORGABE = 24000
+KARTE_VORGABE = "hauptzweig"
+
+
+@dataclass(frozen=True)
+class AufbauEinstellung:
+    aktiv: bool
+    spaces: tuple[str, ...]
+    agent: str
+    modell: str
+    von: time
+    bis: time
+    je_lauf: int
+    je_lauf_fenster: int
+    reserve: int
+    endungen: frozenset[str]
+    ausschluss: tuple[str, ...]
+    max_zeichen: int
+    karte: str  # hauptzweig | loop
+
+
+def einstellung(konfig: Konfig) -> AufbauEinstellung:
+    """`konfig.aufbau` (in `konfig._aufbau_pruefen` validiert) mit den Vorgaben."""
+    roh = konfig.aufbau
+    return AufbauEinstellung(
+        aktiv=roh.get("aktiv", False),
+        spaces=tuple(roh.get("spaces", ())),
+        agent=roh.get("agent", AGENT_VORGABE),
+        modell=roh.get("modell", MODELL_VORGABE),
+        von=time.fromisoformat(roh.get("von", VON_VORGABE)),
+        bis=time.fromisoformat(roh.get("bis", BIS_VORGABE)),
+        je_lauf=roh.get("je_lauf", JE_LAUF_VORGABE),
+        je_lauf_fenster=roh.get("je_lauf_fenster", JE_LAUF_FENSTER_VORGABE),
+        reserve=roh.get("reserve", RESERVE_VORGABE),
+        endungen=frozenset(roh.get("endungen", ENDUNGEN_VORGABE)),
+        ausschluss=tuple(roh.get("ausschluss", AUSSCHLUSS_VORGABE)),
+        max_zeichen=roh.get("max_zeichen", MAX_ZEICHEN_VORGABE),
+        karte=roh.get("karte", KARTE_VORGABE),
+    )
+
+
+def im_fenster(e: AufbauEinstellung, jetzt: datetime) -> bool:
+    """Ortszeit von `jetzt` in `[von, bis)`, dieselbe Regel wie `erstbefuellung.im_fenster`; `bis` 00:00 heisst bis
+    Mitternacht (23:59 zaehlt noch, 00:00 nicht mehr)."""
+    return erstbefuellung.im_fenster(erstbefuellung.ErstEinstellung(e.aktiv, e.von, e.bis, e.agent), jetzt)
