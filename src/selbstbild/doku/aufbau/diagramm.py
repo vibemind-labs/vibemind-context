@@ -14,12 +14,13 @@ from collections.abc import Collection, Mapping, Sequence
 
 from ..graph import Graph
 
-__all__ = ["MAX_KNOTEN", "bereich", "kennung", "space", "system"]
+__all__ = ["MAX_KNOTEN", "bereich", "hat_kanten", "kennung", "space", "system"]
 
 MAX_KNOTEN = 25
 _MAX_KENNUNG = 40  # lesbarer Teil der Kennung
 _MASKEN = str.maketrans({'"': "#quot;", "|": "#124;", "`": "#96;", "[": "#91;", "]": "#93;"})
 _STEUERZEICHEN = frozenset({"Cc", "Cs", "Zl", "Zp"})  # Unicode-Kategorien, die zu einem Leerzeichen werden
+_KANTEN_ZEILE = re.compile(r"^    [A-Za-z0-9_]+ -->", re.MULTILINE)  # Knotenzeilen: nach der Kennung folgt `["`
 _ZUSATZ = {"tabelle": "Tabelle", "ereignis": "Ereignis", "dienst": "Dienst"}  # Knotentyp -> Vorsatz der Beschriftung
 
 # (von, nach) -> Zahl an der Kante; None: Kante ohne Beschriftung, sie wiegt 1
@@ -64,6 +65,11 @@ def _block(beschriftung: Mapping[str, str], weitere: int, kanten: _Kanten) -> st
         *(f'    {k}["{text}"]' for k, text in sorted(knoten.items())),
         *(f"    {von} {pfeil} {nach}" for (von, nach), pfeil in sorted(pfeile.items())),
         "```"])
+
+
+def hat_kanten(block: str) -> bool:
+    """Enthaelt ein Block dieses Moduls mindestens eine Kante? Ein Pfeil in einer Beschriftung zaehlt nicht."""
+    return _KANTEN_ZEILE.search(block) is not None
 
 
 def _gezaehlt(graph: Graph, art: str, gruppe: Mapping[str, str | None]) -> Counter[tuple[str, str]]:
@@ -126,7 +132,8 @@ def space(graph: Graph, space: str, bereich_von: Mapping[str, str]) -> str:
 
 
 def system(graph: Graph, spaces: Sequence[str]) -> str:
-    """Alle `spaces`; eine Kante zaehlt die Ketten-Hops, deren Endknoten (Feld `space`) in zwei von ihnen liegen."""
+    """Alle `spaces`; eine Kante zaehlt die Ketten-Hops, deren Endknoten laut Feld `space` in zwei verschiedenen von
+    ihnen liegen. Die Kettenknoten des Seeds tragen heute kein `space` und geben deshalb keine Kante."""
     alle = set(spaces)
     kanten = _gezaehlt(graph, "hop", {k.id: k.space for k in graph.knoten.values() if k.space in alle})
     gewaehlt = _auswahl(alle, kanten)

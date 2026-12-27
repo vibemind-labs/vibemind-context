@@ -7,7 +7,7 @@ from collections.abc import Iterable
 import pytest
 
 from selbstbild.doku.anker import Beleg
-from selbstbild.doku.aufbau.diagramm import MAX_KNOTEN, bereich, kennung, space, system
+from selbstbild.doku.aufbau.diagramm import MAX_KNOTEN, bereich, hat_kanten, kennung, space, system
 from selbstbild.doku.graph import Graph, Kante, Knoten, kante_id
 
 W = "spaces/x"
@@ -213,7 +213,9 @@ def test_space_kappt_tabellen_vor_bereichen():
 # ---------- System ----------
 
 def test_system_kennt_nur_hop_kanten():
-    knoten = [_symbol(f"spaces/{s}/a.py", "f", sp=s) for s in ("x", "y", "z")]
+    knoten = [Knoten("dienst:hermes", "dienst", "hermes", space="x"),
+              Knoten("komponente:Planer", "komponente", "Planer", space="y"),
+              Knoten("komponente:Archiv", "komponente", "Archiv", space="z")]
     x, y, z = (k.id for k in knoten)
     ohne = Knoten("dienst:d", "dienst", "d")
     g = _graph([*knoten, ohne], [
@@ -222,3 +224,39 @@ def test_system_kennt_nur_hop_kanten():
     block = system(g, ["y", "x", "allein"])  # z steht nicht in der Liste
     assert set(_lesen(block)[0].values()) == {"x", "y", "allein"}
     assert _mit_namen(block) == {("x", "y"): "2", ("y", "x"): "1"}
+    assert hat_kanten(block) is True
+
+
+def test_system_kettenknoten_ohne_space_geben_keine_kante():
+    # wie `ketten_seed._knoten`: `<typ>:<name>`, nur `attribute`, kein `space`
+    dienst = Knoten("dienst:hermes", "dienst", "hermes", attribute={"port": "8080"})
+    komponente = Knoten("komponente:Planer in y", "komponente", "Planer in y", attribute={})
+    spaces = [Knoten(f"space:{s}", "space", s, space=s, datei=f"spaces/{s}") for s in ("x", "y")]
+    g = _graph([dienst, komponente, *spaces], [_hop(dienst.id, komponente.id, 1)])
+    block = system(g, ["x", "y"])
+    assert set(_lesen(block)[0].values()) == {"x", "y"}
+    assert _mit_namen(block) == {}
+    assert hat_kanten(block) is False
+
+
+# ---------- hat_kanten ----------
+
+def test_hat_kanten_leerer_block():
+    assert hat_kanten(LEER) is False
+
+
+def test_hat_kanten_gekappter_block():
+    dateien = [f"{W}/d{i:02}.py" for i in range(40)]
+    block = bereich(_aufrufe((dateien[39], dateien[38], 5)), dateien)
+    assert "weitere" in _lesen(block)[0]
+    assert hat_kanten(block) is True
+
+
+def test_hat_kanten_ohne_beschriftung():
+    a = _symbol(f"{W}/claw/a.py", "f")
+    g = _graph([a, Knoten("tabelle:t", "tabelle", "t")], [_kante("liest_schreibt", a.id, "tabelle:t")])
+    assert hat_kanten(space(g, "x", BEREICH_VON)) is True
+
+
+def test_hat_kanten_liest_keinen_pfeil_aus_einer_beschriftung():
+    assert hat_kanten(system(Graph(), ["a -->|3| b", "    a --> b"])) is False
