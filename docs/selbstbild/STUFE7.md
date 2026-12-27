@@ -112,11 +112,11 @@ Das ist der Ordner, in dem `doku.marker` liegt. `<repo>` und `<hash>` sind kurze
 
 | Name | Was es ist | Löschen |
 |---|---|---|
-| `aufbau-antworten.jsonl` | Antwort-Speicher: jede bezahlte Antwort | nein; Stufen und zurückgenommene Änderungen kosten sonst neue Aufrufe |
+| `aufbau-antworten.jsonl` | Antwort-Speicher: jede angenommene Antwort, auch die Absätze aller Stufen | nein; Stufen und zurückgenommene Änderungen kosten sonst neue Aufrufe |
 | `aufbau-stand-<repo>.json` | Merker für das frühe Ende | ja; der nächste Schritt vergleicht alles neu |
 | `aufbau-schreibt-<repo>.json` | Marke zwischen Schreiben und Commit, normalerweise nicht da | nein; mit ihr räumt der nächste Schritt nach einem Absturz auf |
 | `aufbau-stoerungen-<repo>.json` | Störungen je Datei und Stufe, laufende Pause | ja; Pause und Ruhe enden sofort |
-| `aufbau-karte-<hash>.json` | zuletzt gebaute Karte | ja; sie wird neu gebaut |
+| `aufbau-karte-<hash>.json` | zuletzt gebaute Karte | ja; der nächste Schritt, der nicht früh endet, baut sie neu. Soll das sofort geschehen, auch `aufbau-stand-<repo>.json` löschen |
 | `aufbau-seiten-<repo>-<inhalt>/` | abgelegte Seiten | ja; der nächste Schritt legt sie neu ab, die Seiten im Notizordner bleiben |
 | `aufbau-seiten-<repo>.json` und `.kopie.json` | Zeiger auf die abgelegten Seiten und seine Kopie | ja; wie beim Ordner |
 | `hauptbaum-<hash>/` | Arbeitskopien am Bezugszweig | ja; das nächste Auschecken dauert länger |
@@ -192,16 +192,17 @@ Die Dateien liegen in 9 Bereichen. Das Repo des Betreibers blieb unverändert.
 
 ## Abnahme
 
-Sechs Punkte nach Abschnitt 9 der Spec. Die Ergebnisse trägt der Betreiber nach dem Erstlauf ein.
+Sechs Punkte aus Abschnitt 9 der Spec und einer zusätzlich. Die Ergebnisse trägt der Betreiber nach dem Erstlauf ein.
 
 | Punkt | Prüfung | Ergebnis | Datum |
 |---|---|---|---|
-| 1 Vollständig | Jede Code-Datei des Space hat einen Zustand, keine zählt doppelt. Keine ist mehr `offen`. Die Seite `Zustand` zeigt die Abdeckung. | | |
-| 2 Ruhe | Ein zweiter Lauf ohne Änderung ruft kein Modell, schreibt keine Seite und committet nichts. | | |
-| 3 Differential | Ein Commit am Bezugszweig: Genau die geänderten Dateien werden neu beschrieben. Ein Commit nur auf dem Arbeitszweig des Betreibers löst nichts aus. Den Commit am Bezugszweig zurücknehmen kostet keinen Aufruf, der alte Text steht wieder da. | | |
-| 4 Handarbeit | Eine von Hand geänderte Seite wird nicht überschrieben, der Prüfpunkt `notiz_von_hand` erscheint. | | |
-| 5 Geheimnisse | Keine Adresse, kein Rechnername, kein Schlüssel und keine Mail-Adresse in einer Seite oder Stand-Datei. Geheimnis- und Daten-Dateien sind mit Grund ausgenommen. | | |
-| 6 Stichprobe | Der Betreiber liest 20 Dateien nach: Die Sätze stimmen (Ziel der Spec: mindestens 18). | | |
+| 1 Vollständig | Der Erstlauf endet von selbst. Die Abdeckung ist 100 % der nicht ausgenommenen Code-Dateien (385 bei der Trockenprobe). Eine Datei, die `zurueckgestellt` ist, zählt gegen die 100 %. | | |
+| 2 Ruhe | Ein zweiter Lauf ohne Code-Änderung: 0 Modellaufrufe, keine geänderte Seite, kein Commit. | | |
+| 3 Differential | Eine Datei ändern und in den Bezugszweig bringen: Genau diese Datei wird neu beschrieben, höhere Stufen nur, wenn sich die `kurz` ihrer Kinder geändert hat. Den Commit zurücknehmen: kein Modellaufruf, der alte Text steht wieder da. Ein Commit nur auf einem Arbeitszweig: kein Modellaufruf, keine geänderte Seite. | | |
+| 4 Handarbeit | Eine Seite in Rowboat von Hand ändern: Sie wird nicht überschrieben, der Prüfpunkt `notiz_von_hand` erscheint. | | |
+| 5 Stichprobe | Der Betreiber prüft 20 Dateien: Mindestens 18 Beschreibungen stimmen. | | |
+| 6 Diagramme | Die drei Diagramme (Bereich, Space, System) werden in Rowboat angezeigt. | | |
+| 7 Geheimnisse (zusätzlich, nicht aus Abschnitt 9) | Keine Adresse, kein Rechnername, kein Schlüssel und keine Mail-Adresse in einer Seite oder Stand-Datei. Geheimnis- und Daten-Dateien sind mit Grund ausgenommen. | | |
 
 ## Ausrollen
 
@@ -219,7 +220,9 @@ doku-beschreiber: {bereich: betrieb, klasse: auftrag, modell: haiku, tagesgrenze
 
 - Das Fenster von 22:00 bis 00:00 trägt höchstens etwa 480 Aufrufe: 20 je Schritt, ein Schritt alle 5 Minuten.
 - `tagesgrenze: 600` minus `reserve: 100` lässt 500 Aufrufe für den Erstlauf.
-- Der Erstlauf passt damit mit diesen Einstellungen in einen Abend. Die Grenze von 600 reicht für diesen Space, der Spielraum ist klein (rund 400 von 500).
+- Der Erstlauf passt mit diesen Einstellungen in einen Abend, wenn ein Aufruf im Mittel höchstens etwa 14 Sekunden dauert. Nötig sind rund 17 Aufrufe in jedem der 24 Schritte, und nach 240 Sekunden beginnt ein Schritt nichts Neues mehr. Die Dauer eines Aufrufs ist nicht gemessen.
+- Dauern die Aufrufe länger, bleibt der Rest `offen` und geht im nächsten Fenster weiter. Es geht nichts verloren.
+- Die Grenze von 600 reicht für diesen Space, der Spielraum ist klein (rund 400 von 500).
 - Ein größerer Space braucht mehrere Abende oder für den Erstlauf eine höhere Grenze. Das entscheidet der Betreiber.
 - Während des Erstlaufs committet jeder Schritt einmal (`docs(selbstdoku): …`). Das äußere Repo bekommt also einige Dutzend kleine Commits.
 
@@ -260,7 +263,7 @@ Einen Tick zur Kontrolle abwarten. Dann `aktiv: true` setzen und committen. `kar
 ## Bekannte Grenzen
 
 - **Struktur der Unter-Repos:** Welche Unter-Repos es gibt, bestimmt der `HEAD` der Checkouts, nicht der Bezugszweig. Ein Repo, das nur am Bezugszweig dazukommt, bleibt ohne Meldung ein leerer Ordner. Eines, das dort entfernt wurde, wird weiter ausgecheckt. Ist ein Pfad am Bezugszweig ein Ordner mit Dateien und im Checkout ein Repo, endet der Schritt mit `hauptbaum:fremder_pfad:…`.
-- **Karte und Regeldatei:** Der Schlüssel der gemerkten Karte deckt die Repos der gewählten Spaces, nicht die Regeldatei. Nach einer Änderung an einer Space-Wurzel oder an den Ausschlüssen `aufbau-karte-<hash>.json` löschen.
+- **Karte und Regeldatei:** Der Schlüssel der gemerkten Karte deckt die Repos der gewählten Spaces, nicht die Regeldatei. Nach einer Änderung an einer Space-Wurzel oder an den Ausschlüssen `aufbau-karte-<hash>.json` und `aufbau-stand-<repo>.json` löschen. Die Karte allein reicht nicht: Lief inzwischen ein Tick, endet der nächste Schritt früh und baut sie ohne Meldung nicht neu.
 - **Karte und Dateien außerhalb:** Änderungen nur an Dienstlisten, Compose-Dateien oder SQL außerhalb der Space-Repos bauen die Karte nicht neu. Wer sie sofort braucht, löscht `aufbau-karte-<hash>.json` und `aufbau-stand-<repo>.json`.
 - **Gelöschter Zweig:** Ein auf `origin` gelöschter Zweig wird weiter benutzt, solange der Checkout ihn unter `refs/remotes/origin/` kennt.
 - **Fehlender Zweig:** Er kann bis zu 30 Minuten lang ohne neues Holen gemeldet werden, auch wenn er inzwischen gepusht ist.
@@ -269,5 +272,5 @@ Einen Tick zur Kontrolle abwarten. Dann `aktiv: true` setzen und committen. `kar
 - **Space-Diagramm:** Ereignisse erscheinen nur, wenn eine Datei des Space als Beleg genannt ist. SQL-Funktionen fehlen.
 - **Rechnername-Regel:** Sie lehnt auch Namen wie `threading.local` ab. Eine Datei, deren Beschreibung so etwas nennt, kann mit `unsauber:rechnername` zurückgestellt werden.
 - **Gleicher Inhalt:** Dateien mit gleichem Inhalt teilen sich einen gespeicherten Satz.
-- **Letzter guter Absatz:** Scheitert das Neuschreiben einer Stufe, liegt ihr letzter guter Absatz nur im lokalen Antwort-Speicher. Im Repo steht nur die Kurzfassung.
+- **Absätze der Stufen:** Der Absatz jeder Stufe liegt nur im lokalen Antwort-Speicher, im Repo steht nur ihre Kurzfassung. Geht der lokale Ordner verloren, werden die Absätze neu geschrieben, ein Aufruf je Stufe. Die Sätze der Dateien sind committet und kosten nichts. Auch der letzte gute Absatz einer Stufe, deren Neuschreiben gescheitert ist, liegt nur dort.
 - **Verlorene Fehlversuche:** Kann ein Schritt nicht committen, gehen seine gezählten Fehlversuche verloren. Nach einem gescheiterten Commit begrenzt die Pause die Wiederholungen.
