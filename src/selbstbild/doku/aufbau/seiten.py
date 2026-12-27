@@ -119,7 +119,7 @@ def _abweichung_text(zahl: int | None) -> str:
 def zustand_zeilen(dateien: Mapping[str, Mapping[str, Eintrag]], abweichung: Mapping[str, int | None],
                    zurueckgestellt: Sequence[str] = ()) -> list[str]:
     """Zeilen des Abschnitts „Aufbau-Abdeckung“ der Seite `Zustand`: Tabelle je Space (zaehlt nur Dateien), dann eine
-    Zeile je zurueckgestellter Stufe (`zurueckgestellt`: Kennungen) und je Repo."""
+    Zeile je Repo und je zurueckgestellter Stufe (`zurueckgestellt`: Kennungen)."""
     zeilen = list(ZUSTAND_KOPF)
     for space in sorted(dateien):
         eintraege = dateien[space].values()
@@ -128,10 +128,9 @@ def zustand_zeilen(dateien: Mapping[str, Mapping[str, Eintrag]], abweichung: Map
                       f"{zahl['ausgenommen']} | {zahl['zurueckgestellt']} | {abdeckung(eintraege)} |")
     if abweichung or zurueckgestellt:
         zeilen.append("")
-    zeilen += [f"- Zurückgestellte Stufe: {_maskiert(kennung)}" for kennung in zurueckgestellt]
     zeilen += [f"- {_maskiert(repo) or AUSSEN} – PC-Stand weicht vom Hauptzweig ab: {_abweichung_text(abweichung[repo])}"
                for repo in sorted(abweichung)]
-    return zeilen
+    return zeilen + [f"- Zurückgestellte Stufe: {_maskiert(kennung)}" for kennung in zurueckgestellt]
 
 
 # ---------- Seiten ----------
