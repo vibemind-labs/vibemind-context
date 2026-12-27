@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import stat
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,8 @@ from selbstbild.doku.aufbau.speicher import (
     abgleichen,
     antwort_holen,
     antwort_merken,
+    antwort_schluessel,
+    antworten_pruefen,
     schluessel,
     stand_laden,
     stand_pfad,
@@ -92,6 +95,35 @@ def test_antwort_nach_abgerissener_zeile_geht_nicht_verloren(konfig):
     antwort_merken(konfig, "t", "danach")
     assert antwort_holen(konfig, "s") == "gut"
     assert antwort_holen(konfig, "t") == "danach"
+
+
+def test_unlesbarer_antwort_speicher_ist_kein_leerer(konfig):
+    """Sonst gaelte jede bezahlte Antwort als nie gekauft. Ein Ordner an der Stelle laesst sich nicht lesen."""
+    assert antwort_schluessel(konfig) == frozenset()
+    _antworten(konfig).mkdir(parents=True)
+    for lesen in (lambda: antwort_holen(konfig, "s"), lambda: antwort_schluessel(konfig),
+                  lambda: antworten_pruefen(konfig)):
+        with pytest.raises(OSError):
+            lesen()
+
+
+def test_antworten_pruefen_aendert_keine_antwort(konfig):
+    antworten_pruefen(konfig)  # noch keine Datei, auch kein Ordner
+    antwort_merken(konfig, "s", "gut")
+    vorher = _antworten(konfig).read_bytes()
+    antworten_pruefen(konfig)
+    assert _antworten(konfig).read_bytes() == vorher
+
+
+def test_antworten_pruefen_bemerkt_den_schreibschutz(konfig):
+    antwort_merken(konfig, "s", "gut")
+    _antworten(konfig).chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(OSError):
+            antworten_pruefen(konfig)
+        assert antwort_holen(konfig, "s") == "gut"
+    finally:
+        _antworten(konfig).chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 # ---------- Stand im Repo ----------

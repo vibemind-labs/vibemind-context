@@ -78,9 +78,9 @@ class FakeLaufzeit:
 
 
 def _beschreiben(konfig: Konfig, e: AufbauEinstellung, lauf: FakeLaufzeit, budget: Any,
-                 einheit: Einheit = EINHEIT) -> tuple[str | None, str, bool]:
+                 einheit: Einheit = EINHEIT, **kw: Any) -> tuple[str | None, str, bool]:
     return beschreiben(einheit, "def termine():\n    pass\n", konfig, e, ruft=["sp/m/akte.py"], wird_gerufen=[],
-                       symbol_zeilen=[1], kurz_alt=None, laufzeit=lauf, budget=budget, jetzt=JETZT)
+                       symbol_zeilen=[1], kurz_alt=None, laufzeit=lauf, budget=budget, jetzt=JETZT, **kw)
 
 
 # ---------- Antwort ----------
@@ -309,6 +309,17 @@ def test_antwort_gilt_auch_wenn_merken_scheitert(konfig, e, monkeypatch):
 
     monkeypatch.setattr(beschreiber, "antwort_merken", voll)
     assert _beschreiben(konfig, e, FakeLaufzeit(ROH), FakeBudget()) == (KURZ, "ok", False)
+    fehler: list[OSError] = []
+    assert _beschreiben(konfig, e, FakeLaufzeit(ROH), FakeBudget(), nicht_gemerkt=fehler.append)[1] == "ok"
+    assert [str(f) for f in fehler] == ["Platte voll"]
+
+
+def test_unlesbarer_speicher_kein_aufruf(konfig, e):
+    (konfig.marker.parent / "aufbau-antworten.jsonl").mkdir(parents=True)
+    lauf, budget = FakeLaufzeit(ROH), FakeBudget()
+    kurz, grund, aus_speicher = _beschreiben(konfig, e, lauf, budget)
+    assert (kurz, aus_speicher) == (None, False) and grund.startswith("speicher:")
+    assert lauf.aufrufe == [] and budget.pruefungen == []
 
 
 def test_beschreiben_wirft_nie(konfig, e):

@@ -307,6 +307,13 @@ def test_abweichung_zeile():
         f"- y – {satz} unbekannt"]
 
 
+def test_zustand_nennt_zurueckgestellte_stufen():
+    zeilen = seiten.zustand_zeilen({"a": {}}, {"": 0}, ["bereich:a/(Wurzel)", "bereich:a/[x]"])
+    assert zeilen[3] == "" and zeilen[-2:] == [
+        "- Zurückgestellte Stufe: bereich:a/(Wurzel)", "- Zurückgestellte Stufe: bereich:a/&#91;x&#93;"]
+    assert seiten.zustand_zeilen({"a": {}}, {}, ["system"])[3:] == ["", "- Zurückgestellte Stufe: system"]
+
+
 def test_zustandsseite_ohne_aufbau_unveraendert():
     ohne = rowboat_seiten.seite_zustand(_notizen_graph(), None, [])
     assert rowboat_seiten.seite_zustand(_notizen_graph(), None, [], aufbau=()) == ohne

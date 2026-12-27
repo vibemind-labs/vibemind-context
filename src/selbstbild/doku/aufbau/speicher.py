@@ -6,8 +6,9 @@
   `kennung` jeder Zeile ist der Pfad der Datei bzw. die Kennung der Stufe. Dieses Modul liest die Datei und liefert
   ihren Text; geschrieben und committet wird sie vom Schreibvorgang des Loops.
 
-Kaputte Zeilen werden in beiden Dateien uebergangen. Getrennt wird nur an `\\n`: `str.splitlines` wuerde auch an
-Zeichen wie U+2028 trennen, die unmaskiert in einem JSON-Text stehen duerfen.
+Ein Antwort-Speicher, der da ist, sich aber nicht lesen laesst, ist ein `OSError` und kein leerer: sonst gaelte jede
+bezahlte Antwort als nie gekauft. Kaputte Zeilen werden in beiden Dateien uebergangen. Getrennt wird nur an
+`\\n`: `str.splitlines` wuerde auch an Zeichen wie U+2028 trennen, die unmaskiert in einem JSON-Text stehen duerfen.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from .einheiten import Einheit
 
 __all__ = [
     "FASSUNG", "STAND_ORDNER", "Abgleich", "Eintrag", "abgleichen", "antwort_holen", "antwort_merken",
-    "antwort_schluessel", "schluessel", "stand_laden", "stand_pfad", "stand_text",
+    "antwort_schluessel", "antworten_pruefen", "schluessel", "stand_laden", "stand_pfad", "stand_text",
 ]
 
 FASSUNG = "1"  # Prompt-Fassung; eine Aenderung macht den Antwort-Speicher kalt
@@ -56,10 +57,10 @@ class Abgleich:
 
 
 def _objekte(pfad: Path) -> Iterator[dict[str, object]]:
-    """JSON-Objekte einer JSONL-Datei; fehlt sie oder ist sie nicht lesbar: keine. Kaputte Zeilen fallen weg."""
+    """JSON-Objekte einer JSONL-Datei; fehlt sie: keine. Kaputte Zeilen fallen weg. Nicht lesbar: `OSError`."""
     try:
         zeilen = pfad.read_bytes().split(b"\n")
-    except OSError:
+    except FileNotFoundError:
         return
     for zeile in zeilen:
         try:
@@ -79,6 +80,16 @@ def schluessel(art: str, fingerabdruck: str) -> str:
 
 def _antworten_pfad(konfig: Konfig) -> Path:
     return lokaler_ordner(konfig) / ANTWORTEN_DATEI
+
+
+def antworten_pruefen(konfig: Konfig) -> None:
+    """Vor einem Kauf: laesst sich der Speicher lesen und zum Anhaengen oeffnen? Sonst `OSError`. Aendert keine Antwort;
+    fehlt die Datei, entsteht sie leer."""
+    pfad = _antworten_pfad(konfig)
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    with pfad.open("ab+") as f:
+        f.seek(0)
+        f.read(1)
 
 
 def antwort_holen(konfig: Konfig, schluessel: str) -> str | None:
@@ -132,8 +143,13 @@ def _eintrag(objekt: Mapping[str, object]) -> Eintrag | None:
 
 
 def stand_laden(repo: Path, kennung: str) -> dict[str, Eintrag]:
+    """Fehlt die Datei oder ist sie nicht lesbar: leer."""
     stand: dict[str, Eintrag] = {}
-    for objekt in _objekte(stand_pfad(repo, kennung)):
+    try:
+        objekte = list(_objekte(stand_pfad(repo, kennung)))
+    except OSError:
+        return stand
+    for objekt in objekte:
         name, eintrag = objekt.get("kennung"), _eintrag(objekt)
         if isinstance(name, str) and eintrag is not None:
             stand[name] = eintrag

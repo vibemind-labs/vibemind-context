@@ -5,9 +5,9 @@ trotzdem nicht in jedem Schritt wieder einen Aufruf kostet, gibt es zwei Bremsen
 
 - je Ding (`rel` einer Datei oder Kennung einer Stufe, mit seinem Fingerabdruck): nach der ersten Stoerung kommt es
   zuletzt an die Reihe, ab der zweiten in Folge ruht es `RUHE_S` und wird dann einmal neu versucht
-- fuer den ganzen Schritt: endet er an einer Stoerung oder an einem gescheiterten Commit, folgt eine Pause ohne
-  Modellaufrufe von 10, 20, 40, dann je 60 Minuten; ein gelungener Aufruf beendet sie, nach einem gescheiterten Commit
-  auch ein gelungener
+- fuer den ganzen Schritt: endet er an einer Stoerung oder scheitert das Merken einer Antwort, der Commit oder das
+  Ablegen der Seiten, folgt eine Pause ohne Modellaufrufe von 10, 20, 40, dann je 60 Minuten; ein gelungener (und
+  gemerkter) Aufruf beendet sie, nach einem gescheiterten Commit oder Ablegen auch ein gelungenes
 
 Gemessen wird an `jetzt`. Eine fehlende oder unlesbare Datei ist eine leere; eine Zeit in der Zukunft (verstellte Uhr)
 haelt nichts auf.
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ..konfig import Konfig
@@ -49,11 +49,11 @@ class Stoerungen:
     def __init__(self, konfig: Konfig, *, jetzt: datetime, melden: Callable[[str], None]) -> None:
         self._pfad, self._jetzt, self._melden = stoerungen_pfad(konfig), jetzt, melden
         self._dinge: dict[str, tuple[str, int, str]] = {}  # Name -> (Fingerabdruck, Stoerungen in Folge, letzte)
-        self._pause: tuple[str, int, str] | None = None  # ("aufruf" | "commit", Schritte in Folge, Beginn)
+        # ("aufruf" | "speicher" | "commit" | "seiten", Schritte in Folge, Beginn)
+        self._pause: tuple[str, int, str] | None = None
         self._lesen()
         self._begonnen = False  # in diesem Schritt
-        self.pausiert = self._pause is not None and self._laeuft(
-            self._pause[2], PAUSE_MIN[min(self._pause[1], len(PAUSE_MIN)) - 1] * 60)
+        self.pausiert = self.pause_bis is not None
 
     def _lesen(self) -> None:
         try:
@@ -74,13 +74,18 @@ class Stoerungen:
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             pass
 
-    def _schreiben(self) -> None:
+    def speichern(self) -> None:
+        """Den heutigen Stand schreiben; wirft `OSError`. Vor einem Kauf aufgerufen zeigt das, ob eine Pause danach
+        ueberhaupt gespeichert werden koennte."""
         daten = {
             "dinge": {name: {"fingerabdruck": f, "anzahl": n, "zuletzt": z} for name, (f, n, z) in self._dinge.items()},
             "pause": None if self._pause is None else dict(zip(("art", "folge", "seit"), self._pause)),
         }
+        _atomar(self._pfad, json.dumps(daten, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
+    def _schreiben(self) -> None:
         try:
-            _atomar(self._pfad, json.dumps(daten, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+            self.speichern()
         except OSError as fehler:  # das Bezahlte soll trotzdem in den Commit
             self._melden(f"Aufbau: Störungen nicht gespeichert ({type(fehler).__name__})")
 
@@ -114,14 +119,25 @@ class Stoerungen:
 
     # ----- Pause -----
 
+    @property
+    def pause_bis(self) -> datetime | None:
+        """Ende der laufenden Pause; None, wenn keine laeuft."""
+        if self._pause is None:
+            return None
+        dauer = PAUSE_MIN[min(self._pause[1], len(PAUSE_MIN)) - 1]
+        if not self._laeuft(self._pause[2], dauer * 60):
+            return None
+        return datetime.fromisoformat(self._pause[2]) + timedelta(minutes=dauer)
+
     def pause_beginnen(self, art: str) -> None:
-        """Hoechstens einmal je Schritt; in einer laufenden Pause verlaengert ein gescheiterter Commit sie nicht."""
-        if not self.pausiert and not self._begonnen:
+        """Hoechstens einmal je Schritt; eine laufende Pause wird nicht verlaengert."""
+        if not self._begonnen and (self._pause is None or not self.pausiert):
             self._begonnen = True
             self._pause = (art, 1 if self._pause is None else self._pause[1] + 1, self._jetzt.isoformat())
         self._schreiben()
 
-    def commit_gelungen(self) -> None:
-        if self._pause is not None and self._pause[0] == "commit":
+    def gelungen(self, art: str) -> None:
+        """Commit oder Ablegen (`commit`, `seiten`) hat geklappt: beendet eine Pause, die daran lag."""
+        if self._pause is not None and self._pause[0] == art:
             self._pause = None
             self._schreiben()

@@ -53,9 +53,9 @@ MERKMAL = schluessel("stufe", STUFE.fingerabdruck)
 
 
 def _schreiben(konfig: Konfig, e: AufbauEinstellung, lauf: FakeLaufzeit, budget: Any, stufe: Stufe = STUFE,
-               kanten: Sequence[str] = (), alt: Mapping[str, str] | None = None
+               kanten: Sequence[str] = (), alt: Mapping[str, str] | None = None, **kw: Any
                ) -> tuple[dict[str, str] | None, str, bool]:
-    return stufe_schreiben(stufe, kanten, alt, konfig, e, laufzeit=lauf, budget=budget, jetzt=JETZT)
+    return stufe_schreiben(stufe, kanten, alt, konfig, e, laufzeit=lauf, budget=budget, jetzt=JETZT, **kw)
 
 
 def _prompt(konfig: Konfig, e: AufbauEinstellung, **kw: Any) -> str:
@@ -296,7 +296,18 @@ def test_stufe_gilt_auch_wenn_merken_scheitert(konfig, e, monkeypatch):
         raise OSError("Platte voll")
 
     monkeypatch.setattr(baum, "antwort_merken", voll)
-    assert _schreiben(konfig, e, FakeLaufzeit(ROH), FakeBudget()) == (OBJEKT, "ok", False)
+    fehler: list[OSError] = []
+    for kw in ({}, {"nicht_gemerkt": fehler.append}):
+        assert _schreiben(konfig, e, FakeLaufzeit(ROH), FakeBudget(), **kw) == (OBJEKT, "ok", False)
+    assert [str(f) for f in fehler] == ["Platte voll"]
+
+
+def test_stufe_bei_unlesbarem_speicher_kein_aufruf(konfig, e):
+    (konfig.marker.parent / "aufbau-antworten.jsonl").mkdir(parents=True)
+    lauf, budget = FakeLaufzeit(ROH), FakeBudget()
+    antwort, grund, _ = _schreiben(konfig, e, lauf, budget)
+    assert antwort is None and grund.startswith("speicher:")
+    assert lauf.aufrufe == [] and budget.pruefungen == []
 
 
 def test_stufe_schreiben_wirft_nie(konfig, e):

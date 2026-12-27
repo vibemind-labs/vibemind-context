@@ -196,9 +196,12 @@ def ausgabe_sauber(text: str) -> str | None:
 
 def beschreiben(einheit: Einheit, inhalt: str, konfig: Konfig, e: AufbauEinstellung, *, ruft: Sequence[str],
                 wird_gerufen: Sequence[str], symbol_zeilen: Sequence[int], kurz_alt: str | None,
-                laufzeit: Callable[..., Any], budget: Any, jetzt: datetime) -> tuple[str | None, str, bool]:
+                laufzeit: Callable[..., Any], budget: Any, jetzt: datetime,
+                nicht_gemerkt: Callable[[OSError], None] | None = None) -> tuple[str | None, str, bool]:
     """`(kurz, grund, aus_speicher)`; wirft nie. `grund` ist `ok`, ein Grund von `judge.abo_aufruf`, `ungueltig:…`,
-    `unsauber:…` oder `fehler:<Typ>` bei einem unerwarteten Fehler."""
+    `unsauber:…`, `speicher:<Typ>` (Antwort-Speicher nicht lesbar, kein Aufruf) oder `fehler:<Typ>` bei einem
+    unerwarteten Fehler. Laesst sich die gekaufte Antwort nicht merken, gilt sie trotzdem, und `nicht_gemerkt` erfaehrt
+    den Fehler: ohne die Zeile wird sie bei Bedarf wieder gekauft, der Aufrufer muss das bremsen."""
     geprueft: list[str] = []
 
     def annehmen(roh: str) -> str | None:
@@ -214,7 +217,10 @@ def beschreiben(einheit: Einheit, inhalt: str, konfig: Konfig, e: AufbauEinstell
         if einheit.fingerabdruck is None:
             raise ValueError("Einheit ohne Fingerabdruck")  # nie geoeffnet; der Speicher-Schluessel waere mehrdeutig
         merkmal = schluessel("datei", einheit.fingerabdruck)
-        gemerkt = antwort_holen(konfig, merkmal)
+        try:
+            gemerkt = antwort_holen(konfig, merkmal)
+        except OSError as fehler:
+            return None, f"speicher:{type(fehler).__name__}", False
         if gemerkt is not None:
             return gemerkt, "ok", True
         prompt = prompt_datei(
@@ -226,8 +232,9 @@ def beschreiben(einheit: Einheit, inhalt: str, konfig: Konfig, e: AufbauEinstell
         kurz = geprueft[-1]
         try:
             antwort_merken(konfig, merkmal, kurz)
-        except OSError:
-            pass  # die Antwort ist bezahlt und gut; ohne die Zeile wird sie hoechstens noch einmal gekauft
+        except OSError as fehler:  # die Antwort ist bezahlt und gut
+            if nicht_gemerkt is not None:
+                nicht_gemerkt(fehler)
         return kurz, "ok", False
     except Exception as fehler:  # noqa: BLE001 - nichts wirft aus dem Aufbau-Schritt in den Tick
         return None, f"fehler:{type(fehler).__name__}", False

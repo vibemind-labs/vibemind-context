@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -25,7 +26,7 @@ from selbstbild.doku import konfig as konfig_modul
 from selbstbild.doku import stand as st
 from selbstbild.doku import tick as tk
 from selbstbild.doku import judge, umschreiben
-from selbstbild.doku.aufbau import hauptbaum, lauf, seiten, speicher, stoerungen
+from selbstbild.doku.aufbau import baum, beschreiber, hauptbaum, lauf, seiten, speicher, stoerungen
 from selbstbild.doku.aufbau.lauf import AufbauErgebnis, schritt
 from selbstbild.doku.konfig import Konfig
 
@@ -595,6 +596,262 @@ def test_vorgabe_gibt_prompt_und_antwort_weiter(welt, monkeypatch):
     assert (erg.beschrieben, erg.stufen, erg.abbruch) == (3, 4, None) and len(welt.modell.prompts) == 7
 
 
+def test_ruhende_stufe_haelt_die_ebene_darueber_nicht_auf(welt):
+    """Nach der zweiten Stoerung ruht `rand`; Space und System entstehen ohne diesen Bereich."""
+    _immer_fenster(welt)
+    welt.modell.regel = _stoert("Bereich rand")
+    for minuten in (0, 10):
+        assert welt.schritt(ABEND + timedelta(minutes=minuten)).abbruch == "aufruf:timeout"
+    assert "Space a" not in welt.modell.stufen
+    erg = welt.schritt(ABEND + timedelta(minutes=30))
+    assert (erg.stufen, erg.abbruch) == (2, None) and welt.modell.stufen[-2:] == ["Space a", "System"]
+    assert "bereich:a/rand" not in welt.stand("_stufen")
+
+
+# ---------- Antwort-Speicher nicht schreibbar oder lesbar ----------
+
+def _antworten(welt: Welt) -> Path:
+    return st.lokaler_ordner(welt.konfig) / speicher.ANTWORTEN_DATEI
+
+
+def _merken_scheitert(m: pytest.MonkeyPatch) -> None:
+    """Oeffnen geht, Anhaengen nicht (volle Platte)."""
+    def voll(*_: Any) -> None:
+        raise OSError("Platte voll")
+
+    for modul in (beschreiber, baum, speicher):
+        m.setattr(modul, "antwort_merken", voll)
+
+
+def _nur_dateien(welt: Welt) -> int:
+    """Alle Dateien beschrieben, alle Stufen faellig. Rueckgabe: Zahl der Aufrufe."""
+    welt.aufbau(je_lauf_fenster=3)
+    assert welt.schritt(ABEND - timedelta(minutes=20)).beschrieben == 3
+    welt.aufbau(je_lauf_fenster=20)
+    return len(welt.modell.prompts)
+
+
+def test_stufen_bei_vollem_speicher_ein_kauf_je_pause(welt, monkeypatch):
+    anzahl = _nur_dateien(welt)
+    with monkeypatch.context() as m:
+        _merken_scheitert(m)
+        erg = welt.schritt(ABEND)
+        assert (erg.stufen, erg.abbruch, len(welt.modell.prompts)) == (1, "speicher", anzahl + 1)
+        assert erg.commit is not None and any("nicht gemerkt" in z for z in welt.meldungen)
+        assert "Dieser Teil leistet etwas." in _seite(welt, "Aufbau/a/kern.md")  # bezahlt, also benutzt
+        kopf = _sha(welt.aussen)
+        # Versuche nach 10 und weiteren 20 Minuten, dazwischen kein Aufruf und kein Commit
+        for minuten, versuche in ((5, 1), (9, 1), (10, 2), (15, 2), (29, 2), (30, 3), (69, 3)):
+            erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+            assert len(welt.modell.prompts) == anzahl + versuche, minuten
+            if erg.stufen == 0:
+                assert (erg.abbruch, erg.commit, _sha(welt.aussen)) == ("pause", None, kopf), minuten
+            kopf = _sha(welt.aussen)
+    erg = welt.schritt(ABEND + timedelta(minutes=70))
+    assert (erg.abbruch, erg.stufen) == (None, 4)
+
+
+def test_dateien_bei_vollem_speicher_ein_kauf_je_pause(welt, monkeypatch):
+    _merken_scheitert(monkeypatch)
+    erg = welt.schritt(ABEND)
+    assert (erg.beschrieben, erg.offen, erg.abbruch) == (1, 2, "speicher") and erg.commit is not None
+    kopf = _sha(welt.aussen)
+    for minuten in (1, 5, 9):
+        erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+        assert (erg.abbruch, erg.commit) == ("pause", None)
+    assert _sha(welt.aussen) == kopf and welt.modell.dateien == ["sub/kern/dienst.py"]
+    assert welt.schritt(ABEND + timedelta(minutes=10)).beschrieben == 1
+    assert welt.modell.dateien == ["sub/kern/dienst.py", "sub/kern/klient.py"]  # der Stand behaelt das Gekaufte
+
+
+def test_schreibgeschuetzter_speicher_kein_aufruf(welt):
+    """Vor dem ersten Aufruf bemerkt: nichts gekauft, kein Commit, keine Pause; danach geht es sofort weiter."""
+    anzahl, kopf = _nur_dateien(welt), _sha(welt.aussen)
+    _antworten(welt).chmod(stat.S_IREAD)
+    try:
+        for minuten in (0, 5, 10):
+            welt.meldungen.clear()
+            erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+            assert (erg.stufen, erg.abbruch, erg.commit) == (0, "speicher", None)
+            assert sum("Antwort-Speicher" in z for z in welt.meldungen) == 1
+    finally:
+        _antworten(welt).chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert len(welt.modell.prompts) == anzahl and _sha(welt.aussen) == kopf
+    erg = welt.schritt(ABEND + timedelta(minutes=15))
+    assert (erg.stufen, erg.abbruch) == (4, None)
+
+
+def test_ohne_schreibbare_bremse_kein_aufruf(welt, monkeypatch):
+    """Volle Platte: laesst sich auch die Pause nicht speichern, kaufte sonst jeder Schritt dieselbe Antwort neu."""
+    _merken_scheitert(monkeypatch)
+    stoerungen.stoerungen_pfad(welt.konfig).mkdir(parents=True)
+    for minuten in (0, 5, 10):
+        welt.meldungen.clear()
+        erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+        assert (erg.offen, erg.abbruch) == (3, "speicher")
+        assert sum("Störungs-Datei" in z for z in welt.meldungen) == 1
+    assert welt.modell.prompts == []
+
+
+def test_unlesbarer_speicher_kein_aufruf_und_seiten_bleiben(welt):
+    """Ein Ordner an der Stelle der Datei laesst sich nicht lesen."""
+    welt.schritt(ABEND - timedelta(minutes=20))
+    _commit(welt.gegenstelle, "rand/x.py", "def x():\n    return 3\n")
+    anzahl, kopf, vorher = len(welt.modell.prompts), _sha(welt.aussen), _seiten_hash(welt.konfig)
+    beiseite = _antworten(welt).rename(_antworten(welt).with_name("beiseite"))
+    _antworten(welt).mkdir()
+    for minuten in (20, 25, 30):
+        welt.meldungen.clear()
+        erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+        assert (erg.beschrieben, erg.stufen, erg.offen, erg.abbruch, erg.commit) == (0, 0, 1, "speicher", None)
+        assert sum("Antwort-Speicher" in z for z in welt.meldungen) == 1
+    assert len(welt.modell.prompts) == anzahl and _sha(welt.aussen) == kopf
+    assert _seiten_hash(welt.konfig) == vorher  # die Absaetze der Stufen gehen nicht verloren
+    _antworten(welt).rmdir()
+    beiseite.rename(_antworten(welt))
+    erg = welt.schritt(ABEND + timedelta(minutes=35))
+    assert (erg.beschrieben, erg.abbruch, len(welt.modell.prompts)) == (1, None, anzahl + 1)
+
+
+def test_speicher_faellt_mitten_im_schritt_aus(welt):
+    _nur_dateien(welt)
+    vorher = _seiten_hash(welt.konfig)
+
+    def weg() -> None:
+        _antworten(welt).unlink()
+        _antworten(welt).mkdir()
+
+    anzahl = len(welt.modell.prompts)
+    echt = welt.modell.regel
+    welt.modell.regel = lambda p: (weg() if len(welt.modell.prompts) == anzahl + 1 else None) or echt(p)
+    erg = welt.schritt(ABEND)
+    assert (erg.stufen, erg.abbruch, len(welt.modell.prompts)) == (1, "speicher", anzahl + 1)
+    assert erg.commit == _sha(welt.aussen) and _seiten_hash(welt.konfig) == vorher
+
+
+# ---------- Seiten-Ablage scheitert ----------
+
+@pytest.mark.parametrize("fehler", [PermissionError("gesperrt"), RuntimeError("kaputt")])
+def test_gescheiterte_ablage_haelt_den_commit_nicht_auf(welt, monkeypatch, fehler):
+    """Ungueltige Antworten: der gezaehlte Fehlversuch ist committet und die Pause haelt den naechsten Kauf auf."""
+    welt.modell.antwort = "kein json"
+
+    def wirft(*_: Any) -> Any:
+        raise fehler
+
+    with monkeypatch.context() as m:
+        m.setattr(seiten, "ablegen", wirft)
+        erg = welt.schritt(ABEND)
+        assert (erg.abbruch, erg.commit) == ("seiten", _sha(welt.aussen)) and len(welt.modell.prompts) == 3
+        assert {e.fehlversuche for e in welt.stand().values()} == {1} and welt.status() == ""
+        assert any("Seiten" in z and type(fehler).__name__ in z for z in welt.meldungen)
+        for minuten in (5, 9):
+            erg = welt.schritt(ABEND + timedelta(minutes=minuten))
+            assert (erg.abbruch, erg.commit, len(welt.modell.prompts)) == ("pause", None, 3)
+        erg = welt.schritt(ABEND + timedelta(minutes=10))
+        assert (erg.abbruch, len(welt.modell.prompts)) == ("seiten", 6)
+        assert {e.fehlversuche for e in welt.stand().values()} == {2}
+        assert welt.schritt(ABEND + timedelta(minutes=25)).abbruch == "pause"  # jetzt 20 Minuten
+    assert seiten.laden(welt.konfig)[0] == []
+    erg = welt.schritt(ABEND + timedelta(minutes=26))
+    assert (erg.commit, len(welt.modell.prompts)) == (None, 6) and seiten.laden(welt.konfig)[0]
+    assert welt.schritt(ABEND + timedelta(minutes=27)).zurueckgestellt_dateien == 3  # die Ablage klappt: Pause vorbei
+
+
+def test_ablage_wird_ohne_aufruf_nachgeholt(welt, monkeypatch, leser):
+    def wirft(*_: Any) -> Any:
+        raise OSError("voll")
+
+    with monkeypatch.context() as m:
+        m.setattr(seiten, "ablegen", wirft)
+        assert welt.schritt().abbruch == "seiten"
+        kopf, anzahl = _sha(welt.aussen), len(welt.modell.prompts)
+        assert set(welt.zustaende().values()) == {"fertig"} and anzahl == 7
+        for _ in range(2):  # kein frueher Ausstieg, solange die Ablage fehlt
+            erg = welt.schritt()
+            assert (erg.abbruch, erg.commit) == ("seiten", None)
+    assert welt.schritt().abbruch is None and len(leser) == 4
+    assert "Dieser Teil leistet etwas." in _seite(welt, "Aufbau/a/kern.md")
+    assert welt.schritt() == AufbauErgebnis(0, 0, 0, 0, None, None) and len(leser) == 4
+    assert len(welt.modell.prompts) == anzahl and _sha(welt.aussen) == kopf
+
+
+# ---------- Was der Betreiber sieht ----------
+
+def test_abschlusszeile_nennt_abgelehnte_antworten(welt):
+    """Drei bezahlte, ungueltige Antworten je Schritt duerfen nicht wie Fertigwerden aussehen."""
+    welt.modell.regel = lambda p: "kein json" if "/kern/" in p.split("<<<DATEI")[0] else '{"kurz": "a[[b]]"}'
+    for versuch in (1, 2, 3):
+        erg = welt.schritt()
+        assert erg.aufrufe == 3 and erg.abgelehnt == {"ungueltig:kein_json": 2, "ungueltig:markup": 1}
+        assert erg.zurueckgestellt_dateien == (3 if versuch == 3 else 0)
+    assert welt.meldungen[-1] == (
+        "Aufbau: 0 Datei(en) beschrieben, 0 aus dem Speicher, 0 Stufe(n), 0 offen; 3 Aufruf(e), 3 Antwort(en) abgelehnt "
+        "(ungueltig:kein_json: 2, ungueltig:markup: 1); zurückgestellt: 3 Datei(en), 0 Stufe(n)")
+    erg = welt.schritt()  # frueher Ausstieg: die Gesamtzahl bleibt sichtbar
+    assert (erg.aufrufe, erg.abgelehnt, erg.zurueckgestellt_dateien) == (0, {}, 3)
+
+
+def test_abschlusszeile_nennt_den_abbruch(welt):
+    welt.modell.code = 1
+    welt.schritt()
+    assert welt.meldungen[-1].endswith("3 offen; 1 Aufruf(e), 0 Antwort(en) abgelehnt; zurückgestellt: 0 Datei(en), "
+                                       "0 Stufe(n); Abbruch: aufruf:exit:1")
+
+
+def test_zurueckgestellte_stufe_ist_sichtbar(welt, capsys):
+    welt.modell.regel = lambda p: "kein json" if "Bereich rand" in p else None
+    for _ in range(3):
+        erg = welt.schritt()
+    assert (erg.zurueckgestellt_dateien, erg.zurueckgestellt_stufen) == (0, 1)
+    assert "- Zurückgestellte Stufe: bereich:a/rand" in seiten.laden(welt.konfig)[2]
+    assert _befehl(welt, "--status") == 0
+    daten = json.loads(capsys.readouterr().out)
+    assert daten["zurueckgestellt"] == {"dateien": 0, "stufen": 1, "kennungen": ["bereich:a/rand"]}
+    # neue Kurzfassung darunter: die Stufe ist wieder faellig, nicht mehr zurueckgestellt
+    welt.modell.regel = lambda p: "kein json" if "Bereich rand" in p else '{"kurz": "Neu."}' if "<<<PFAD" in p else None
+    _commit(welt.gegenstelle, "rand/x.py", "def x():\n    return 3\n")
+    assert welt.schritt().zurueckgestellt_stufen == 0
+    assert not any("Zurückgestellte Stufe" in z for z in seiten.laden(welt.konfig)[2])
+
+
+def test_status_nennt_gruende_ruhe_und_pause(welt, capsys):
+    _immer_fenster(welt)
+    welt.modell.regel = lambda p: "kein json" if "<<<PFAD\nsub/rand/x.py" in p else None
+    for minuten in range(3):
+        welt.schritt(ABEND + timedelta(minutes=minuten))
+    _commit(welt.gegenstelle, "kern/dienst.py", DIENST + "\n\nA = 1\n")
+    welt.modell.regel = _stoert("<<<PFAD\nsub/kern/dienst.py\n")
+    for minuten in (40, 50):
+        assert welt.schritt(ABEND + timedelta(minutes=minuten)).abbruch == "aufruf:timeout"
+    ordner = st.lokaler_ordner(welt.konfig)
+    vorher = sorted((p, p.stat().st_mtime_ns) for p in ordner.iterdir())
+    for minuten, pause in ((55, (ABEND + timedelta(minutes=70)).isoformat()), (70, None)):
+        assert _befehl(welt, "--status", jetzt=ABEND + timedelta(minutes=minuten)) == 0
+        daten = json.loads(capsys.readouterr().out)
+        assert daten["pause_bis"] == pause and daten["ruhend"] == 1
+        assert daten["spaces"] == [{**ZAHLEN, "fertig": 1, "offen": 1, "zurueckgestellt": 1, "abdeckung": "33 %",
+                                    "ruhend": 1, "gruende": {"ungueltig:kein_json": 1}}]
+        assert daten["zurueckgestellt"] == {"dateien": 1, "stufen": 0, "kennungen": []}
+    assert sorted((p, p.stat().st_mtime_ns) for p in ordner.iterdir()) == vorher
+
+
+def test_status_nennt_hoechstens_20_stufen(welt, capsys):
+    monat = {f"b{i:02}": f"def f{i}():\n    return {i}\n" for i in range(21)}
+    for name, text in monat.items():
+        (welt.gegenstelle / name).mkdir()
+        (welt.gegenstelle / name / "x.py").write_text(text, encoding="utf-8")
+    _git(welt.gegenstelle, "add", "-A")
+    _git(welt.gegenstelle, "commit", "-q", "-m", "viele")
+    welt.aufbau(je_lauf_fenster=500)
+    welt.modell.regel = lambda p: "kein json" if "<<<STUFE" in p else None
+    for _ in range(3):
+        welt.schritt()
+    assert _befehl(welt, "--status") == 0
+    daten = json.loads(capsys.readouterr().out)["zurueckgestellt"]
+    assert (daten["dateien"], daten["stufen"], len(daten["kennungen"])) == (0, 23, 20)
+
+
 # ---------- Stufen warten und behalten ihren Text ----------
 
 def _seite(welt: Welt, rel: str) -> str:
@@ -751,6 +1008,7 @@ def test_unbekannter_space_wird_gemeldet(welt):
     assert any("fehlt" in z and "nicht konfiguriert" in z for z in welt.meldungen)
     welt.aufbau(spaces=["fehlt"])
     assert welt.schritt() == AufbauErgebnis(0, 0, 0, 0, "kein_space", None)
+    assert welt.meldungen[-1].endswith("Abbruch: kein_space")
 
 
 def test_hauptbaum_fehler_ist_ein_grund(welt):
@@ -1091,14 +1349,15 @@ def _befehl(welt: Welt, *mehr: str, jetzt: datetime = ABEND) -> int:
 
 
 ZAHLEN = {"space": "a", "gesamt": 3, "fertig": 0, "offen": 3, "ausgenommen": 0, "zurueckgestellt": 0,
-          "abdeckung": "0 %"}
+          "abdeckung": "0 %", "ruhend": 0, "gruende": {}}
+NICHTS = {"zurueckgestellt": {"dateien": 0, "stufen": 0, "kennungen": []}, "ruhend": 0, "pause_bis": None}
 
 
 def test_status_ohne_baum_nennt_nur_den_stand(welt, capsys):
     assert _befehl(welt, "--status") == 0
     assert json.loads(capsys.readouterr().out) == {
         "spaces": [{**ZAHLEN, "gesamt": 0, "offen": 0, "abdeckung": "–"}],
-        "budget": {"agent": AGENT, "grenze": 600, "heute": 0}, "stand": {}, "aktiv": True}
+        "budget": {"agent": AGENT, "grenze": 600, "heute": 0}, "stand": {}, "aktiv": True, **NICHTS}
     assert not st.lokaler_ordner(welt.konfig).exists()
 
 
@@ -1110,7 +1369,7 @@ def test_status_liest_nur(welt, capsys, monkeypatch):
         assert _befehl(welt, "--status", "--spaces", "a") == 0
     assert json.loads(capsys.readouterr().out) == {
         "spaces": [ZAHLEN], "budget": {"agent": AGENT, "grenze": 600, "heute": 0},
-        "stand": {"sub": f"Hauptzweig {hb.commits['sub'][:7]}"}, "aktiv": True}
+        "stand": {"sub": f"Hauptzweig {hb.commits['sub'][:7]}"}, "aktiv": True, **NICHTS}
     assert sorted((p, p.stat().st_mtime_ns) for p in st.lokaler_ordner(welt.konfig).iterdir()) == vorher
     assert welt.modell.prompts == [] and welt.status() == "" and not (welt.aussen / "docs").exists()
 
@@ -1128,7 +1387,8 @@ def test_einmal_macht_einen_schritt(welt, capsys):
     assert _befehl(welt, "--einmal") == 0
     daten = json.loads(capsys.readouterr().out)
     assert daten == {"beschrieben": 3, "aus_speicher": 0, "stufen": 4, "offen": 0, "abbruch": None,
-                     "commit": _sha(welt.aussen)}
+                     "commit": _sha(welt.aussen), "aufrufe": 7, "abgelehnt": {}, "zurueckgestellt_dateien": 0,
+                     "zurueckgestellt_stufen": 0}
     assert _befehl(welt, "--status") == 0
     assert json.loads(capsys.readouterr().out)["spaces"] == [{**ZAHLEN, "fertig": 3, "offen": 0, "abdeckung": "100 %"}]
 

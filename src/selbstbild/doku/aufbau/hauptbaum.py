@@ -199,7 +199,8 @@ def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., An
     # sonst nur Hauptzweige, deren Zeiger auf einen vorhandenen Stand fuehrt
     bezug = {rel: f"origin/{name}" for rel, name in eingestellt.items()} | {
         rel: z for rel, c in checkouts.items()
-        if rel in umfang and rel not in eingestellt and (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
+        if rel in umfang and rel not in eingestellt
+        and (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
     auftraege = {f"{rel}:{eingestellt[rel]}" if rel in eingestellt else rel:
                  (checkouts[rel], _hol_argumente(z.removeprefix("origin/"), eingestellt=rel in eingestellt))
                  for rel, z in bezug.items()}

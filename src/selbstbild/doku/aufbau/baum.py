@@ -196,10 +196,12 @@ def stufe_pruefen(roh: str) -> tuple[dict[str, str] | None, str | None]:
 # ---------- Aufruf ----------
 
 def stufe_schreiben(stufe: Stufe, kanten: Sequence[str], alt: Mapping[str, str] | None, konfig: Konfig,
-                    e: AufbauEinstellung, *, laufzeit: Callable[..., Any], budget: Any, jetzt: datetime
+                    e: AufbauEinstellung, *, laufzeit: Callable[..., Any], budget: Any, jetzt: datetime,
+                    nicht_gemerkt: Callable[[OSError], None] | None = None
                     ) -> tuple[dict[str, str] | None, str, bool]:
-    """`({"kurz", "text"}, "ok", aus_speicher)` oder `(None, grund, False)`; wirft nie. Gruende wie bei
-    `beschreiber.beschreiben`."""
+    """`({"kurz", "text"}, "ok", aus_speicher)` oder `(None, grund, False)`; wirft nie. Gruende und `nicht_gemerkt` wie
+    bei `beschreiber.beschreiben`. Der Text einer Stufe liegt nur im Antwort-Speicher: laesst er sich nicht merken, ist
+    die Stufe im naechsten Schritt wieder faellig."""
     geprueft: list[dict[str, str]] = []
 
     def annehmen(roh: str) -> str | None:
@@ -213,7 +215,10 @@ def stufe_schreiben(stufe: Stufe, kanten: Sequence[str], alt: Mapping[str, str] 
 
     try:
         merkmal = schluessel("stufe", stufe.fingerabdruck)
-        gemerkt = antwort_holen(konfig, merkmal)
+        try:
+            gemerkt = antwort_holen(konfig, merkmal)
+        except OSError as fehler:
+            return None, f"speicher:{type(fehler).__name__}", False
         if gemerkt is not None:
             antwort, _ = antwort_lesen(gemerkt, _FELDER)
             if antwort is not None:  # sonst kaputt: neu kaufen, die spaetere Zeile gewinnt
@@ -226,8 +231,9 @@ def stufe_schreiben(stufe: Stufe, kanten: Sequence[str], alt: Mapping[str, str] 
         try:
             antwort_merken(konfig, merkmal,
                            json.dumps(antwort, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-        except OSError:
-            pass  # die Antwort ist bezahlt und gut; ohne die Zeile wird sie hoechstens noch einmal gekauft
+        except OSError as fehler:  # die Antwort ist bezahlt und gut
+            if nicht_gemerkt is not None:
+                nicht_gemerkt(fehler)
         return antwort, "ok", False
     except Exception as fehler:  # noqa: BLE001 - nichts wirft aus dem Aufbau-Schritt in den Tick
         return None, f"fehler:{type(fehler).__name__}", False

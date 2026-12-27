@@ -1,7 +1,8 @@
 """Der Aufbau-Schritt als Ganzes: ein Aufruf von `schritt` beschreibt, was offen ist, und committet den Stand.
 
 Ablauf: Kopf und Stand-Dateien des Repos pruefen, Hauptbaum bereitstellen, Dateien der Spaces mit dem Stand im Repo
-abgleichen, Karte, Dateien beschreiben, Stufen schreiben, Seiten ablegen, Stand committen.
+abgleichen, Karte, Dateien beschreiben, Stufen schreiben, Stand committen, Seiten ablegen. Erst der Commit, dann die
+Seiten: sie lassen sich aus dem Stand jederzeit ohne Aufruf neu bauen, gezaehlte Fehlversuche nicht.
 Der Aufrufer haelt die Sperre des Loops (`tick.tick`, `aufbau --einmal`).
 
 Wann ein Modellaufruf erlaubt ist:
@@ -15,6 +16,11 @@ Nur eine unbrauchbare Antwort (`ungueltig:…`, `unsauber:…`) ist ein Fehlvers
 Stoerung (claude fehlt, Exit-Code, Zeitueberschreitung …) beendet die Aufrufe dieses Schritts, ohne etwas zu zaehlen;
 danach bremst `stoerungen` (Pause fuer alle, Ruhe fuer die gestoerte Datei oder Stufe).
 
+Gekauft wird nur, was sich merken laesst: Vor dem ersten Aufruf muss sich der Antwort-Speicher zum Anhaengen oeffnen
+und die Stoerungs-Datei (die Bremse) schreiben lassen. Scheitert das Merken danach trotzdem, gilt die Antwort in diesem
+Schritt, es folgt kein weiterer Aufruf, und die Pause bremst die naechsten Schritte. Ist der Speicher nicht lesbar, endet
+der Schritt vor der Karte.
+
 Eine Stufe wartet, bis darunter nichts mehr offen oder faellig ist, damit sie nicht in jedem Schritt des Erstlaufs neu
 geschrieben wird; so lange behaelt sie ihren Text. Was ruht, haelt sie nicht auf.
 
@@ -25,8 +31,9 @@ Zwischen Schreiben und Commit liegt lokal `aufbau-schreibt-<repo>.json` (Pfad ->
 Schritt die Marke vor, ist der vorige dazwischen abgestuerzt: was genau so daliegt, setzt er auf den committeten Inhalt.
 
 `AufbauErgebnis.abbruch` nennt den ersten Grund: `kein_space`, `kopf`, `stand_fremd`, `hauptbaum:<grund>`, `budget`,
-`budget:<grund>`, `aufruf:<grund>`, `pause`, `zeit`, `commit` oder `fehler:<Typ>`. Nach `budget…`, `aufruf…`, `pause`
-und `zeit` wird gespeichert und committet, was fertig ist.
+`budget:<grund>`, `aufruf:<grund>`, `speicher`, `pause`, `zeit`, `commit`, `seiten` oder `fehler:<Typ>`. Nach
+`budget…`, `aufruf…`, `pause`, `zeit` und einem nicht schreibbaren `speicher` wird gespeichert und committet, was fertig
+ist.
 """
 
 from __future__ import annotations
@@ -40,8 +47,9 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +74,7 @@ ZEITGRENZE_S = 240
 MAX_FEHLVERSUCHE = 3
 MAX_LISTE = 40  # so viele Zeilen je Aufrufliste im Prompt
 MAX_GRUND = 160
+MAX_KENNUNGEN = 20  # zurueckgestellte Stufen, die `status` beim Namen nennt
 FEHLVERSUCH = ("ungueltig:", "unsauber:")  # nur diese Gruende liegen an der Datei oder Stufe selbst
 STUFEN = "_stufen"  # Kennung der Stand-Datei der Stufen
 LETZTER_TEXT = "stufe-letzter-text"  # Art im Antwort-Speicher, dazu die Kennung der Stufe
@@ -82,6 +91,20 @@ class AufbauErgebnis:
     offen: int  # offene Dateien aller Spaces nach dem Schritt
     abbruch: str | None
     commit: str | None
+    aufrufe: int = 0  # Modellaufrufe, auch gescheiterte
+    abgelehnt: Mapping[str, int] = field(default_factory=dict)  # Grund -> bezahlte, aber unbrauchbare Antworten
+    # Gesamtzahlen des Stands, kein Ergebnis dieses Schritts: beim Vergleich zweier Ergebnisse zaehlen sie nicht
+    zurueckgestellt_dateien: int = field(default=0, compare=False)
+    zurueckgestellt_stufen: int = field(default=0, compare=False)
+
+    def zeile(self) -> str:
+        """Abschlusszeile fuer das Log: auch ein Schritt, der nur Unbrauchbares gekauft hat, ist so zu erkennen."""
+        gruende = ", ".join(f"{grund}: {n}" for grund, n in self.abgelehnt.items())
+        return (f"Aufbau: {self.beschrieben} Datei(en) beschrieben, {self.aus_speicher} aus dem Speicher, {self.stufen} "
+                f"Stufe(n), {self.offen} offen; {self.aufrufe} Aufruf(e), {sum(self.abgelehnt.values())} Antwort(en) "
+                f"abgelehnt{f' ({gruende})' if gruende else ''}; zurückgestellt: {self.zurueckgestellt_dateien} "
+                f"Datei(en), {self.zurueckgestellt_stufen} Stufe(n)"
+                + (f"; Abbruch: {self.abbruch}" if self.abbruch else ""))
 
 
 # ---------- Kleine Helfer ----------
@@ -331,11 +354,16 @@ class _Schritt:
         self.fenster = im_fenster(e, jetzt)
         self.hoechstens = e.je_lauf_fenster if self.fenster else e.je_lauf
         self.aufrufe = 0
-        self.gesperrt = False  # kein Aufruf mehr in diesem Schritt (Budget, Werkzeug oder Pause)
+        self.abgelehnt: Counter[str] = Counter()
+        self.gesperrt = False  # kein Aufruf mehr in diesem Schritt (Budget, Werkzeug, Antwort-Speicher oder Pause)
+        self.speicher_geprueft = False  # vor dem ersten Aufruf
+        self.speicher_defekt = False  # nicht schreibbar oder nicht lesbar
+        self.speicher_unlesbar = False  # ohne die gemerkten Absaetze keine neuen Seiten
+        self.bekannt: set[str] = set()  # Schluessel im Antwort-Speicher
         self.stoerungen = Stoerungen(konfig, jetzt=jetzt, melden=melden)
         self.uebergangen: set[str] = set()  # Dateien und Stufen, die nach Stoerungen ruhen
-        self.gescheiterte_stufen: set[str] = set()  # in diesem Schritt: kein zweiter Versuch
-        self._texte: dict[str, dict[str, str]] = {}  # gefundene Stufentexte je Speicher-Schluessel
+        self.gefragte_stufen: set[str] = set()  # in diesem Schritt: kein zweiter Aufruf
+        self._texte: dict[str, dict[str, str]] = {}  # gefundene und gekaufte Stufentexte je Speicher-Schluessel
         self.beschrieben = self.aus_speicher = self.n_stufen = 0
         self.abbruch: str | None = None
         self.commit: str | None = None
@@ -353,8 +381,10 @@ class _Schritt:
         return [rel for stand in self.dateien.values() for rel, x in stand.items() if x.zustand == "offen"]
 
     def ergebnis(self) -> AufbauErgebnis:
-        return AufbauErgebnis(self.beschrieben, self.aus_speicher, self.n_stufen, len(self.offene()), self.abbruch,
-                              self.commit)
+        return AufbauErgebnis(
+            self.beschrieben, self.aus_speicher, self.n_stufen, len(self.offene()), self.abbruch, self.commit,
+            self.aufrufe, dict(sorted(self.abgelehnt.items())), _anzahl(self.dateien, "zurueckgestellt"),
+            len(self.zurueckgestellte_stufen()))
 
     def abbrechen(self, grund: str) -> None:
         self.abbruch = self.abbruch or grund  # der erste Grund zaehlt
@@ -378,7 +408,32 @@ class _Schritt:
             self.gesperrt = True
             self.abbrechen("pause")
             return False
+        if not self.speicher_geprueft:
+            try:
+                speicher.antworten_pruefen(self.konfig)
+            except OSError as fehler:  # was sich nicht merken laesst, wird nicht gekauft
+                self.speicher_aus(f"Antwort-Speicher nicht schreibbar ({type(fehler).__name__}) – kein Aufruf")
+                return False
+            try:
+                self.stoerungen.speichern()
+            except OSError as fehler:  # ohne Bremse kaufte nach einem Fehler jeder Schritt dasselbe neu
+                self.speicher_aus(f"Störungs-Datei nicht schreibbar ({type(fehler).__name__}) – kein Aufruf")
+                return False
+            self.speicher_geprueft = True
         return True
+
+    def speicher_aus(self, was: str, *, unlesbar: bool = False) -> None:
+        """Der Antwort-Speicher (oder die Datei seiner Bremse) ist ausgefallen: kein Aufruf mehr, eine Meldung."""
+        if not self.speicher_defekt:
+            self.melden(f"Aufbau: {was}")
+        self.speicher_defekt = self.gesperrt = True
+        self.speicher_unlesbar = self.speicher_unlesbar or unlesbar
+        self.abbrechen("speicher")
+
+    def nicht_gemerkt(self, fehler: OSError) -> None:
+        """Eine Antwort ist bezahlt, steht aber nicht im Speicher. Ohne Pause kaufte jeder Schritt sie neu."""
+        self.speicher_aus(f"Antwort-Speicher nicht schreibbar, Antwort nicht gemerkt ({type(fehler).__name__})")
+        self.stoerungen.pause_beginnen("speicher")
 
     def ruht(self, name: str, fingerabdruck: str | None) -> bool:
         if not self.stoerungen.ruht(name, fingerabdruck):
@@ -398,10 +453,17 @@ class _Schritt:
         return self._laufzeit(*args, **kwargs)
 
     def angenommen(self, name: str, fingerabdruck: str | None, grund: str, aus_speicher: bool) -> bool:
-        """False, wenn die Anfrage am Budget oder am Werkzeug gescheitert ist: Abbruch, aber kein Fehlversuch."""
+        """False, wenn die Anfrage am Budget, am Antwort-Speicher oder am Werkzeug gescheitert ist: Abbruch, aber kein
+        Fehlversuch."""
         if grund == "ok" or grund.startswith(FEHLVERSUCH):
-            self.stoerungen.geantwortet(name, aufruf_gelungen=grund == "ok" and not aus_speicher)
+            if grund != "ok":
+                self.abgelehnt[grund] += 1
+            self.stoerungen.geantwortet(
+                name, aufruf_gelungen=grund == "ok" and not aus_speicher and not self.speicher_defekt)
             return True
+        if grund.startswith("speicher:"):
+            self.speicher_aus(f"Antwort-Speicher nicht lesbar ({grund.removeprefix('speicher:')})", unlesbar=True)
+            return False
         self.gesperrt = True
         if grund.startswith("budget:"):
             self.abbrechen("budget")
@@ -440,7 +502,6 @@ class _Schritt:
 
     def beschreiben(self, aufrufe: _Aufrufe, *, gestoerte: bool) -> None:
         """Offene Dateien beschreiben: entweder die gesunden oder die mit einer Stoerung im letzten Versuch."""
-        bekannt = set(speicher.antwort_schluessel(self.konfig))
         stand_von = {rel: stand for stand in self.dateien.values() for rel in stand}
         # ein offener Eintrag ohne heutige Datei (Entfernen-Sperre) wird uebergangen
         offen = [rel for rel in self.offene() if rel in self.einheit
@@ -448,8 +509,8 @@ class _Schritt:
         for rel in baum.ordnen(offen, self.geaendert, aufrufe.eingehend):
             einheit = self.einheit[rel]
             merkmal = speicher.schluessel("datei", einheit.fingerabdruck or "")
-            if merkmal not in bekannt and (self.ruht(rel, einheit.fingerabdruck)
-                                           or not self.darf_rufen(erstlauf=rel not in self.geaendert)):
+            if merkmal not in self.bekannt and (self.ruht(rel, einheit.fingerabdruck)
+                                                or not self.darf_rufen(erstlauf=rel not in self.geaendert)):
                 continue
             if self.zeit_vorbei():
                 return
@@ -463,13 +524,13 @@ class _Schritt:
             kurz, grund, aus_speicher = beschreiber.beschreiben(
                 einheit, inhalt, self.konfig, self.e, ruft=aufrufe.ruft(rel), wird_gerufen=aufrufe.wird_gerufen(rel),
                 symbol_zeilen=aufrufe.symbol_zeilen.get(rel, ()), kurz_alt=alt.kurz, laufzeit=self.laufzeit,
-                budget=self.budget, jetzt=self.jetzt)
+                budget=self.budget, jetzt=self.jetzt, nicht_gemerkt=self.nicht_gemerkt)
             if not self.angenommen(rel, einheit.fingerabdruck, grund, aus_speicher):
                 continue
             if kurz is None:
                 stand_von[rel][rel] = _gescheitert(alt, einheit.fingerabdruck, grund)
                 continue
-            bekannt.add(merkmal)
+            self.bekannt.add(merkmal)
             self.aus_speicher += aus_speicher
             self.beschrieben += not aus_speicher
             stand_von[rel][rel] = Eintrag("fertig", einheit.fingerabdruck, kurz, self.lauf,
@@ -480,13 +541,20 @@ class _Schritt:
     def stufen(self) -> list[baum.Stufe]:
         return baum.stufen(self.dateien, self.bereich, self.stufen_stand)
 
+    def zurueckgestellte_stufen(self) -> list[str]:
+        return _zurueckgestellte_stufen(self.stufen(), self.stufen_stand)
+
     def _stufentext(self, fingerabdruck: str | None) -> dict[str, str] | None:
-        """`{"kurz", "text"}` einer Stufe aus dem Antwort-Speicher."""
+        """`{"kurz", "text"}` einer Stufe, in diesem Schritt gekauft oder aus dem Antwort-Speicher."""
         return self._text_holen(speicher.schluessel("stufe", fingerabdruck or ""))
 
     def _text_holen(self, merkmal: str) -> dict[str, str] | None:
         if merkmal not in self._texte:
-            roh = speicher.antwort_holen(self.konfig, merkmal)
+            try:
+                roh = speicher.antwort_holen(self.konfig, merkmal)
+            except OSError as fehler:
+                self.speicher_aus(f"Antwort-Speicher nicht lesbar ({type(fehler).__name__})", unlesbar=True)
+                return None
             text = beschreiber.antwort_lesen(roh, {"kurz", "text"})[0] if roh is not None else None
             if text is None:
                 return None
@@ -523,26 +591,29 @@ class _Schritt:
             # je Ebene neu gerechnet: eine neue Kurzfassung darunter aendert den Fingerabdruck
             for stufe in self.faellige():
                 name, fingerabdruck = stufe.kennung, stufe.fingerabdruck
-                if stufe.art != art or name in self.gescheiterte_stufen or (
-                        not gestoerte and self.stoerungen.gestoert(name, fingerabdruck)):
+                if stufe.art != art or (not gestoerte and self.stoerungen.gestoert(name, fingerabdruck)):
                     continue
                 if self._stufentext(fingerabdruck) is None and (
-                        self.ruht(name, fingerabdruck) or not self.darf_rufen(erstlauf=False)):
+                        name in self.gefragte_stufen or self.ruht(name, fingerabdruck)
+                        or not self.darf_rufen(erstlauf=False)):
                     continue
                 if self.zeit_vorbei():
                     return
                 alt = self.stufen_stand.get(name) or Eintrag("offen")
                 antwort, grund, aus_speicher = baum.stufe_schreiben(
                     stufe, aufrufe.kanten(stufe, self.bereich), self._alter_text(name, alt), self.konfig, self.e,
-                    laufzeit=self.laufzeit, budget=self.budget, jetzt=self.jetzt)
+                    laufzeit=self.laufzeit, budget=self.budget, jetzt=self.jetzt, nicht_gemerkt=self.nicht_gemerkt)
+                if not aus_speicher:
+                    self.gefragte_stufen.add(name)
                 if not self.angenommen(name, fingerabdruck, grund, aus_speicher):
                     continue
                 if antwort is None:
-                    self.gescheiterte_stufen.add(name)
                     self._text_aufheben(name, alt)
                     self.stufen_stand[name] = _gescheitert(alt, fingerabdruck, grund)
                     continue
                 self.n_stufen += 1
+                # auch wenn das Merken gescheitert ist: die Seiten nehmen den Text, und die Stufe ist nicht mehr faellig
+                self._texte[speicher.schluessel("stufe", fingerabdruck)] = antwort
                 self.stufen_stand[name] = Eintrag("fertig", fingerabdruck, antwort["kurz"], self.lauf)
 
     def _text_aufheben(self, kennung: str, alt: Eintrag) -> None:
@@ -556,7 +627,7 @@ class _Schritt:
         try:
             speicher.antwort_merken(self.konfig, merkmal, json.dumps(text, ensure_ascii=False, sort_keys=True))
         except OSError as fehler:
-            self.melden(f"Aufbau: letzter Text von {kennung} nicht gemerkt ({type(fehler).__name__})")
+            self.nicht_gemerkt(fehler)
 
     def _alter_text(self, kennung: str, x: Eintrag) -> dict[str, str]:
         """Letzte gute Fassung einer Stufe, auch nach Fehlversuchen."""
@@ -566,17 +637,31 @@ class _Schritt:
     # ----- Seiten -----
 
     def seiten_ablegen(self, graph: Graph, karten_hinweis: str) -> None:
+        """Seiten aus dem Stand bauen und ablegen. Scheitert das, bleibt der Commit gueltig; der Abbruch verhindert den
+        fruehen Ausstieg, bis ein Schritt sie ohne Aufruf nachgeholt hat."""
+        try:
+            self._seiten_ablegen(graph, karten_hinweis)
+        except Exception as fehler:  # noqa: BLE001 - jeder Fehler wird zum Grund
+            self.melden(f"Aufbau: Seiten nicht abgelegt ({karte._grund(fehler)})")
+            self.abbrechen("seiten")
+            self.stoerungen.pause_beginnen("seiten")
+
+    def _seiten_ablegen(self, graph: Graph, karten_hinweis: str) -> None:
         texte = {s.kennung: self._alter_text(s.kennung, self.stufen_stand[s.kennung]) for s in self.stufen()
                  if s.kennung in self.stufen_stand}
+        if self.speicher_unlesbar:  # sonst verloeren die abgelegten Seiten ihre Absaetze
+            return
         notizen = seiten.bauen(
             self.dateien, self.bereich, texte, graph, stand_hinweis=seiten_hinweis(karten_hinweis),
             wurzeln={s: self.hb.konfig.spaces[s].wurzel for s in self.e.spaces}, ordner=self.konfig.rowboat_notizen)
         hinweise = _repo_hinweise(self.e, self.hb)
         zusatz = ", unvollständig" if karten_hinweis.endswith(", unvollständig") else ""
-        zustand = seiten.zustand_zeilen(self.dateien, {r: _abweichung(self.konfig, self.e, r) for r in hinweise})
+        zustand = seiten.zustand_zeilen(self.dateien, {r: _abweichung(self.konfig, self.e, r) for r in hinweise},
+                                        self.zurueckgestellte_stufen())
         zustand += [f"- Dokumentierter Stand {seiten._maskiert(r) or seiten.AUSSEN}: {hinweise[r]}{zusatz}"
                     for r in sorted(hinweise)]
         seiten.ablegen(self.konfig, notizen, zustand)
+        self.stoerungen.gelungen("seiten")
 
     # ----- Commit -----
 
@@ -614,7 +699,7 @@ class _Schritt:
             self.stoerungen.pause_beginnen("commit")
         else:
             marke.unlink(missing_ok=True)
-            self.stoerungen.commit_gelungen()
+            self.stoerungen.gelungen("commit")
 
     # ----- Ablauf -----
 
@@ -622,6 +707,11 @@ class _Schritt:
         # ab hier gilt der alte Merker nicht mehr: nach einem Absturz soll der naechste Schritt nicht frueh aussteigen
         _merker_pfad(self.konfig).unlink(missing_ok=True)
         self.abgleichen()
+        try:
+            self.bekannt = set(speicher.antwort_schluessel(self.konfig))
+        except OSError as fehler:  # jede bezahlte Antwort gaelte sonst als nie gekauft
+            self.speicher_aus(f"Antwort-Speicher nicht lesbar ({type(fehler).__name__}) – kein Schritt", unlesbar=True)
+            return
         graph, hinweis = karte.karte(self.konfig, self.e, self.hb, melden=self.melden)
         aufrufe = _Aufrufe(graph)
         for gestoerte in (False, True):  # was zuletzt gestoert war, erst nach allem Gesunden
@@ -631,8 +721,8 @@ class _Schritt:
         if self.uebergangen:
             namen = ", ".join(sorted(self.uebergangen))
             self.melden(f"Aufbau: nach wiederholter Störung 24 Stunden übergangen: {namen}")
-        self.seiten_ablegen(graph, hinweis)
         self.committen()
+        self.seiten_ablegen(graph, hinweis)
         self._merken()
 
     def _merken(self) -> None:
@@ -663,15 +753,35 @@ def _gescheitert(alt: Eintrag, fingerabdruck: str | None, grund: str) -> Eintrag
         grund=grund, fehlversuche=versuche)
 
 
-def _offen_im_stand(konfig: Konfig, e: AufbauEinstellung) -> int:
-    return sum(x.zustand == "offen" for s in e.spaces for x in speicher.stand_laden(konfig.repo, s).values())
+def _anzahl(dateien: Mapping[str, Mapping[str, Eintrag]], zustand: str) -> int:
+    return sum(x.zustand == zustand for x in chain.from_iterable(stand.values() for stand in dateien.values()))
+
+
+def _zurueckgestellte_stufen(stufen: Sequence[baum.Stufe], stand: Mapping[str, Eintrag]) -> list[str]:
+    """Kennungen der heutigen Stufen, die nach drei Fehlversuchen am heutigen Fingerabdruck liegen bleiben."""
+    return [s.kennung for s in stufen if (x := stand.get(s.kennung)) is not None and x.zustand == "zurueckgestellt"
+            and x.fingerabdruck == s.fingerabdruck]
+
+
+def _ohne_arbeit(konfig: Konfig, e: AufbauEinstellung, abbruch: str | None, offen: int | None = None
+                 ) -> AufbauErgebnis:
+    """Ergebnis eines Schritts, der vor dem Einlesen endet, mit den Zahlen aus dem Stand im Repo."""
+    dateien = {s: speicher.stand_laden(konfig.repo, s) for s in e.spaces}
+    bereich: dict[str, str] = {}
+    for space, stand in dateien.items():
+        bereich.update(_bereiche(stand, (), konfig.spaces[space].wurzel))
+    stufen_stand = speicher.stand_laden(konfig.repo, STUFEN)
+    stufen = _zurueckgestellte_stufen(baum.stufen(dateien, bereich, stufen_stand), stufen_stand)
+    return AufbauErgebnis(0, 0, 0, _anzahl(dateien, "offen") if offen is None else offen, abbruch, None,
+                          zurueckgestellt_dateien=_anzahl(dateien, "zurueckgestellt"),
+                          zurueckgestellt_stufen=len(stufen))
 
 
 def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = subprocess.run, budget: Any = None,
             uhr: Callable[[], float] = time.monotonic, melden: Melden | None = None) -> AufbauErgebnis:
     """Ein Aufbau-Schritt (siehe Moduldoku); wirft nie. `laufzeit` fuehrt nur den Modellbefehl aus; die Vorgabe
-    wird durch `run_mit_baumende` ersetzt, denn unter Windows wartet `subprocess.run` nach seiner Zeitgrenze unbegrenzt auf
-    Enkel, die die Ausgabe offen halten. `budget` None laedt den Budget-Waechter wie `judge.abo_aufruf`, `uhr` misst die
+    wird durch `run_mit_baumende` ersetzt, denn unter Windows wartet `subprocess.run` nach seiner Zeitgrenze unbegrenzt
+    auf Enkel, die die Ausgabe offen halten. `budget` None laedt den Budget-Waechter wie `judge.abo_aufruf`, `uhr` misst die
     Zeitgrenze."""
     if laufzeit is subprocess.run:
         laufzeit = run_mit_baumende
@@ -687,31 +797,33 @@ def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = s
                 melden(f"Aufbau: Space {space} ist nicht konfiguriert – übergangen")
         e = dataclasses.replace(e, spaces=tuple(s for s in dict.fromkeys(e.spaces) if s in konfig.spaces))
         if not e.spaces:
+            melden("Aufbau: kein konfigurierter Space in doku.aufbau.spaces; Abbruch: kein_space")
             return AufbauErgebnis(0, 0, 0, 0, "kein_space", None)
         hindernis = _hindernis(konfig, [_stand_rel(k) for k in (*e.spaces, STUFEN)], melden, heilen=True)
         if hindernis is not None:  # was nicht gespeichert werden kann, wird auch nicht gekauft
-            return AufbauErgebnis(0, 0, 0, _offen_im_stand(konfig, e), hindernis, None)
+            return _ohne_arbeit(konfig, e, hindernis)
         try:
             hb = hauptbaum.bereitstellen(konfig, jetzt=jetzt, spaces=e.spaces)
         except (messbaum.MessbaumFehler, OSError) as fehler:
             grund = fehler.grund if isinstance(fehler, messbaum.MessbaumFehler) else type(fehler).__name__
             melden(f"Aufbau: Hauptbaum nicht bereit ({karte._grund(fehler)})")
-            return AufbauErgebnis(0, 0, 0, _offen_im_stand(konfig, e),
-                                  f"hauptbaum:{karte.schwaerzen(grund)[:MAX_GRUND]}", None)
+            return _ohne_arbeit(konfig, e, f"hauptbaum:{karte.schwaerzen(grund)[:MAX_GRUND]}")
         wartend = _nichts_zu_tun(konfig, e, hb, im_fenster(e, jetzt))
         if wartend is not None:
-            return AufbauErgebnis(0, 0, 0, wartend, None, None)
+            return _ohne_arbeit(konfig, e, None, wartend)
         lauf = _Schritt(konfig, e, hb, jetzt=jetzt, laufzeit=laufzeit, budget=budget,
                         zeit_um=lambda: uhr() - start >= ZEITGRENZE_S, melden=melden)
         lauf.laufen()
         erg = lauf.ergebnis()
-        melden(f"Aufbau: {erg.beschrieben} Datei(en) beschrieben, {erg.aus_speicher} aus dem Speicher, {erg.stufen} "
-               f"Stufe(n), {erg.offen} offen" + (f"; Abbruch: {erg.abbruch}" if erg.abbruch else ""))
+        melden(erg.zeile())
         return erg
     except Exception as fehler:  # noqa: BLE001 - nichts wirft aus dem Aufbau-Schritt in den Tick
         melden(f"Aufbau: {karte._grund(fehler)}")
         bisher = lauf.ergebnis() if lauf is not None else AufbauErgebnis(0, 0, 0, 0, None, None)
-        return dataclasses.replace(bisher, abbruch=f"fehler:{type(fehler).__name__}")
+        erg = dataclasses.replace(bisher, abbruch=f"fehler:{type(fehler).__name__}")
+        if lauf is not None:  # was bis dahin bezahlt wurde, soll zu sehen sein
+            melden(erg.zeile())
+        return erg
 
 
 # ---------- Status (nur lesend) ----------
@@ -740,23 +852,46 @@ def _status_hinweis(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, repo: s
 
 
 def status(konfig: Konfig, e: AufbauEinstellung, *, jetzt: datetime, budget: Any = None) -> dict[str, object]:
-    """Zahlen je Space, Budget heute und Stand des Hauptbaums. Holt und schreibt nichts, ruft kein Modell und braucht
-    keine Sperre. Jeder Space aus `e.spaces` muss konfiguriert sein."""
+    """Zahlen je Space, Zurueckgestelltes, Ruhendes, Pause, Budget heute und Stand des Hauptbaums. Holt und schreibt
+    nichts, ruft kein Modell und braucht keine Sperre. Jeder Space aus `e.spaces` muss konfiguriert sein."""
     hb = _vorhandener_baum(konfig, e)
-    zeilen: list[dict[str, object]] = []
+    stoerungen = Stoerungen(konfig, jetzt=jetzt, melden=lambda _zeile: None)  # liest nur
+    dateien: dict[str, dict[str, Eintrag]] = {}
+    bereich: dict[str, str] = {}
     for space in dict.fromkeys(e.spaces):
-        stand = speicher.stand_laden(konfig.repo, space)
+        stand = dateien[space] = speicher.stand_laden(konfig.repo, space)
+        heute: list[Einheit] = []
         if hb is not None:  # nur im Speicher: so saehe der Stand nach dem naechsten Abgleich aus
-            heute = einheiten(hb.wurzel, space, konfig.spaces[space].wurzel, e,
-                              ausschluss_namen=konfig.ausschluss_namen, ausschluss_pfade=konfig.ausschluss_pfade)
+            heute = list(einheiten(hb.wurzel, space, konfig.spaces[space].wurzel, e,
+                                   ausschluss_namen=konfig.ausschluss_namen, ausschluss_pfade=konfig.ausschluss_pfade))
             speicher.abgleichen(stand, heute, baum_leer=not heute)
+        bereich.update(_bereiche(stand, heute, konfig.spaces[space].wurzel))
+    stufen_stand = speicher.stand_laden(konfig.repo, STUFEN)
+    stufen = baum.stufen(dateien, bereich, stufen_stand)
+    ruhende_stufen = [s.kennung for s in stufen if stoerungen.ruht(s.kennung, s.fingerabdruck)]
+    zeilen: list[dict[str, object]] = []
+    ruhend = len(ruhende_stufen)
+    for space, stand in dateien.items():
         zahl = Counter(x.zustand for x in stand.values())
+        ruhende = sum(x.zustand == "offen" and stoerungen.ruht(rel, x.fingerabdruck) for rel, x in stand.items())
+        ruhend += ruhende
         zeilen.append({"space": space, "gesamt": len(stand),
                        **{z: zahl[z] for z in ("fertig", "offen", "ausgenommen", "zurueckgestellt")},
-                       "abdeckung": seiten.abdeckung(stand.values())})
+                       "abdeckung": seiten.abdeckung(stand.values()),
+                       # der Name eines Space darf `/` enthalten, der eines Bereichs nicht
+                       "ruhend": ruhende + sum(k == f"space:{space}" or k.rpartition("/")[0] == f"bereich:{space}"
+                                               for k in ruhende_stufen),
+                       "gruende": dict(sorted(Counter(x.grund or "ohne Grund" for x in stand.values()
+                                                      if x.zustand == "zurueckgestellt").items()))})
+    zurueckgestellt = _zurueckgestellte_stufen(stufen, stufen_stand)
+    pause_bis = stoerungen.pause_bis
     zahlen = _tageszahlen(konfig, e.agent, budget, jetzt)
     return {
         "spaces": zeilen,
+        "zurueckgestellt": {"dateien": _anzahl(dateien, "zurueckgestellt"), "stufen": len(zurueckgestellt),
+                            "kennungen": zurueckgestellt[:MAX_KENNUNGEN]},
+        "ruhend": ruhend,
+        "pause_bis": pause_bis.isoformat() if pause_bis is not None else None,
         "budget": None if isinstance(zahlen, str) else {"agent": e.agent, "grenze": zahlen[0], "heute": zahlen[1]},
         "stand": {} if hb is None else {
             repo: _status_hinweis(konfig, e, hb, repo, hinweis) for repo, hinweis in _repo_hinweise(e, hb).items()},
