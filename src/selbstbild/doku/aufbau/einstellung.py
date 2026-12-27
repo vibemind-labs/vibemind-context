@@ -8,7 +8,7 @@ from datetime import datetime, time
 from .. import erstbefuellung
 from ..konfig import Konfig
 
-__all__ = ["AufbauEinstellung", "einstellung", "im_fenster"]
+__all__ = ["AufbauEinstellung", "einstellung", "im_fenster", "zweig_fuer"]
 
 AGENT_VORGABE = "doku-beschreiber"
 MODELL_VORGABE = "haiku"
@@ -38,6 +38,7 @@ class AufbauEinstellung:
     ausschluss: tuple[str, ...]
     max_zeichen: int
     karte: str  # hauptzweig | loop
+    zweige: tuple[tuple[str, str], ...] = ()  # (Repo-Pfad relativ zum aeusseren Repo, "" = aussen; Zweigname)
 
 
 def einstellung(konfig: Konfig) -> AufbauEinstellung:
@@ -57,7 +58,13 @@ def einstellung(konfig: Konfig) -> AufbauEinstellung:
         ausschluss=tuple(roh.get("ausschluss", AUSSCHLUSS_VORGABE)),
         max_zeichen=roh.get("max_zeichen", MAX_ZEICHEN_VORGABE),
         karte=roh.get("karte", KARTE_VORGABE),
+        zweige=tuple(roh.get("zweige", {}).items()),
     )
+
+
+def zweig_fuer(e: AufbauEinstellung, repo_rel: str) -> str | None:
+    """Eingestellter Bezugszweig dieses Repos; None = Hauptzweig der Gegenstelle."""
+    return dict(e.zweige).get(repo_rel)
 
 
 def im_fenster(e: AufbauEinstellung, jetzt: datetime) -> bool:

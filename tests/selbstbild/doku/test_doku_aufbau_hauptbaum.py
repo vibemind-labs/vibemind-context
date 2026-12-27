@@ -312,3 +312,104 @@ def test_ohne_head_ist_messbaum_fehler(repos, tmp_path):
     with pytest.raises(messbaum.MessbaumFehler) as fehler:
         bereitstellen(dataclasses.replace(repos.konfig, repo=leer), jetzt=JETZT)
     assert fehler.value.grund == "kein_head"
+
+
+# ---------- Bezugszweig je Repo (Task 2b) ----------
+
+def zweig_anlegen(r: Repos, name: str = "feat/x") -> str:
+    """Zweig mit zwei weiteren Dateien auf der Gegenstelle von `sub`; der echte Checkout kennt ihn noch nicht."""
+    _git(r.gegenstelle, "checkout", "-q", "-b", name)
+    _commit(r.gegenstelle, "zweig_a.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n")
+    sha = _commit(r.gegenstelle, "zweig_b.py", "B = 1\n")
+    _git(r.gegenstelle, "checkout", "-q", "main")
+    return sha
+
+
+def mit_zweigen(konfig: Konfig, **zweige: str) -> Konfig:
+    return dataclasses.replace(konfig, aufbau={**konfig.aufbau, "zweige": zweige})
+
+
+def test_eingestellter_zweig_wird_bezug(repos):
+    sha = zweig_anlegen(repos)
+    laufzeit = Zaehler()
+    hb = bereitstellen(mit_zweigen(repos.konfig, sub="feat/x"), jetzt=JETZT, laufzeit=laufzeit)
+    assert {p.name for p in (hb.wurzel / "sub").glob("*.py")} == {"lib.py", "zweig_a.py", "zweig_b.py"}
+    assert hb.commits["sub"] == sha and hb.zweige == (("sub", "feat/x"),) and hb.geholt is True
+    assert hb.quelle == {"": "head", "sub": "zweig"}
+    assert len(laufzeit.aufrufe) == 1  # genau dieser Zweig, als voller Ref-Name
+    assert "refs/heads/feat/x:refs/remotes/origin/feat/x" in laufzeit.aufrufe[0]
+    assert "main" not in laufzeit.aufrufe[0]
+
+
+def test_ohne_einstellung_wie_bisher(repos):
+    zweig_anlegen(repos)
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    assert hb.commits["sub"] == repos.sha_origin_main and hb.zweige == () and hb.quelle["sub"] == "hauptzweig"
+
+
+@pytest.mark.parametrize("laufzeit", [subprocess.run, fetch_scheitert])
+def test_fehlender_zweig_wirft_messbaumfehler(repos, laufzeit):
+    hb = bereitstellen(repos.konfig, jetzt=JETZT)
+    with pytest.raises(messbaum.MessbaumFehler) as fehler:
+        bereitstellen(mit_zweigen(repos.konfig, sub="feat/gibt-es-nicht"), jetzt=JETZT, laufzeit=laufzeit)
+    assert "sub" in fehler.value.grund and "feat/gibt-es-nicht" in fehler.value.grund
+    assert _sha(hb.wurzel / "sub") == repos.sha_origin_main  # der Baum bleibt, wo er war
+
+
+def test_eingestellter_zweig_ohne_gegenstelle_faellt_nicht_auf_head(repos):
+    with pytest.raises(messbaum.MessbaumFehler, match="main"):  # aussen hat einen lokalen Zweig `main`, kein `origin`
+        bereitstellen(repos.konfig, jetzt=JETZT, zweige={"": "main"})
+
+
+@pytest.mark.parametrize("pfad", ["sbu", "sub/innen", "Sub"])
+def test_unbekannter_repo_pfad_wirft_messbaumfehler(repos, pfad):
+    laufzeit = Zaehler()
+    with pytest.raises(messbaum.MessbaumFehler) as fehler:
+        bereitstellen(repos.konfig, jetzt=JETZT, zweige={"sub": "main", pfad: "main"}, laufzeit=laufzeit)
+    assert pfad in fehler.value.grund and laufzeit.aufrufe == []
+
+
+def test_parameter_zweige_ersetzt_einstellung(repos):
+    sha = zweig_anlegen(repos)
+    konfig = mit_zweigen(repos.konfig, sub="feat/gibt-es-nicht")
+    hb = bereitstellen(konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
+    assert hb.commits["sub"] == sha and hb.zweige == (("sub", "feat/x"),)
+    hb = bereitstellen(konfig, jetzt=JETZT, zweige={})  # leer ersetzt auch
+    assert hb.commits["sub"] == repos.sha_origin_main and hb.zweige == ()
+
+
+def test_neu_eingestellter_zweig_wird_sofort_geholt(repos):
+    """Der Abstand von 30 Minuten zaehlt je Zweig: ein gerade geholter Hauptzweig sagt nichts ueber `feat/x`."""
+    bereitstellen(repos.konfig, jetzt=JETZT)
+    sha = zweig_anlegen(repos)
+    laufzeit = Zaehler()
+    for minuten in (1, 5):
+        hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=minuten), zweige={"sub": "feat/x"},
+                           laufzeit=laufzeit)
+        assert hb.commits["sub"] == sha
+    bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=6), laufzeit=laufzeit)
+    assert len(laufzeit.aufrufe) == 1
+
+
+def test_eingestellter_zweig_folgt_auch_umgeschriebener_geschichte(repos):
+    zweig_anlegen(repos)
+    bereitstellen(repos.konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
+    _git(repos.gegenstelle, "checkout", "-q", "-B", "feat/x", "main")
+    neu = _commit(repos.gegenstelle, "anders.py", "N = 1\n")
+    hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=30), zweige={"sub": "feat/x"})
+    assert hb.commits["sub"] == neu and hb.geholt is True
+
+
+def test_eingestellter_zweig_holen_scheitert_nimmt_letzten_bekannten_stand(repos):
+    sha = zweig_anlegen(repos)
+    bereitstellen(repos.konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
+    hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=30), zweige={"sub": "feat/x"},
+                       laufzeit=fetch_scheitert)
+    assert hb.commits["sub"] == sha and hb.geholt is False and hb.zweige == (("sub", "feat/x"),)
+
+
+def test_eingestellter_zweig_laesst_den_echten_checkout_unberuehrt(repos):
+    zweig_anlegen(repos)
+    vorher = (_zustand(repos.aussen), _zustand(repos.sub))
+    bereitstellen(repos.konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
+    assert (_zustand(repos.aussen), _zustand(repos.sub)) == vorher

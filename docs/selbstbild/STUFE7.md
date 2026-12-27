@@ -5,6 +5,10 @@ Der Aufbau-Schritt beschreibt Dateien, Ordner und Spaces von unten nach oben, am
 - **Plan:** `Vibemind_V1/docs/superpowers/plans/2026-12-27-selbstdoku-stufe1-pilot.md`
 - **Spec:** `Vibemind_V1/docs/superpowers/specs/2026-12-27-selbstdoku-differential-design.md`
 
+## Bezugszweig je Repo
+
+Ohne Einstellung gilt je Repo der Hauptzweig der Gegenstelle (`origin/HEAD`). Liegt die Arbeit eines Unter-Repos auf einem anderen Zweig, nennt ihn die Regeldatei unter `doku.aufbau.zweige`, z. B. `vibemind-os/spaces/beispiel: feat/x`. Der Schlüssel ist der Pfad relativ zum äußeren Repo, `""` steht für das äußere Repo selbst. Geholt und dokumentiert wird dann genau dieser Zweig, und die Seiten nennen als Stand `Zweig feat/x <sha7>`. Es gibt keinen stillen Rückfall: Ist der Zweig nach dem Holen unbekannt oder der Pfad kein Repo der Struktur, bricht das Bereitstellen mit einer Meldung ab. Scheitert nur das Holen, gilt wie beim Hauptzweig der letzte bekannte Stand des Zweigs. Zum Ausprobieren ersetzt `--zweig REPO=ZWEIG` (wiederholbar) die Einstellung für einen Aufruf von `--graph-messen`.
+
 ## Messung: Karte am Hauptzweig
 
 Befehl: `python -m selbstbild doku aufbau <wurzel> --graph-messen --spaces sales-claw`

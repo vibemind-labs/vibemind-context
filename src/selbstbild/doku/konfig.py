@@ -196,14 +196,43 @@ def _erstbefuellung_pruefen(erst: dict[str, Any]) -> None:
 
 AUFBAU_SCHLUESSEL = frozenset({
     "aktiv", "spaces", "agent", "modell", "von", "bis", "je_lauf", "je_lauf_fenster", "reserve", "endungen",
-    "ausschluss", "max_zeichen", "karte",
+    "ausschluss", "max_zeichen", "karte", "zweige",
 })
 AUFBAU_KARTEN = ("hauptzweig", "loop")
+_ZWEIGNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+ZWEIG_MAX_ZEICHEN = 200
+
+
+def _zweigname_gueltig(name: Any) -> bool:
+    """Ein Zweigname, nie eine Option oder ein Refspec. `HEAD` waere der Zeiger `origin/HEAD`, also still der
+    Hauptzweig (unter Windows in jeder Schreibweise)."""
+    return (isinstance(name, str) and len(name) <= ZWEIG_MAX_ZEICHEN and _ZWEIGNAME.fullmatch(name) is not None
+            and ".." not in name and "//" not in name and not name.endswith(("/", ".lock")) and name.upper() != "HEAD")
+
+
+def _repo_pfad_gueltig(pfad: Any) -> bool:
+    """`""` (aeusseres Repo) oder ein relativer Pfad mit `/`."""
+    if not isinstance(pfad, str):
+        return False
+    return pfad == "" or (not set(pfad) & set("\\:")
+                          and all(teil.strip() and teil not in (".", "..") for teil in pfad.split("/")))
+
+
+def zweige_pruefen(zweige: Any, schluessel: str) -> None:
+    """Zuordnung Repo-Pfad -> Zweigname; ein Verstoss ist ein `KonfigFehler`, der `schluessel` nennt."""
+    if not isinstance(zweige, dict):
+        raise KonfigFehler(f"{schluessel} muss Repo-Pfade auf Zweignamen abbilden")
+    for pfad, name in zweige.items():
+        if not _repo_pfad_gueltig(pfad):
+            raise KonfigFehler(f"{schluessel}: ungueltiger Repo-Pfad {pfad!r} (relativ, mit /, oder leer)")
+        if not _zweigname_gueltig(name):
+            raise KonfigFehler(f"{schluessel}: ungueltiger Zweigname fuer {pfad!r}")
 
 
 def _aufbau_pruefen(aufbau: dict[str, Any]) -> None:
     """Selbstdoku Stufe 1: Schluessel und Werte des Abschnitts `aufbau`; `von`/`bis` wie bei der Erstbefuellung,
-    `karte` aus `AUFBAU_KARTEN`. Fehlende Schluessel: Vorgaben in `aufbau.einstellung`."""
+    `karte` aus `AUFBAU_KARTEN`, `zweige` wie in `zweige_pruefen`. Fehlende Schluessel:
+    Vorgaben in `aufbau.einstellung`."""
     unbekannt = sorted(map(str, set(aufbau) - AUFBAU_SCHLUESSEL))
     if unbekannt:
         raise KonfigFehler(f"aufbau: unbekannte Schluessel {', '.join(unbekannt)}")
@@ -227,6 +256,7 @@ def _aufbau_pruefen(aufbau: dict[str, Any]) -> None:
         raise KonfigFehler("aufbau: von und bis duerfen nicht gleich sein")
     if aufbau.get("karte", "hauptzweig") not in AUFBAU_KARTEN:
         raise KonfigFehler(f"aufbau.karte muss {' oder '.join(AUFBAU_KARTEN)} sein")
+    zweige_pruefen(aufbau.get("zweige", {}), "aufbau.zweige")
 
 
 # Schluessel des Abschnitts `doku:` (alle der alten config/doku_loop.yaml plus die der Stufe 4)

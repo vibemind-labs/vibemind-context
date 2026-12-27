@@ -14,7 +14,7 @@
     aufgabe --pruefen|--umschalten|--zurueck [--trocken]
                                       Windows-Aufgabe "VibeMind Doku-Loop" pruefen, auf diesen Loop umschalten
                                       (mit Sicherung des lokalen Zustands) oder zurueck (siehe aufgabe.py)
-    aufbau --graph-messen [--spaces a,b]
+    aufbau --graph-messen [--spaces a,b] [--zweig REPO=ZWEIG ...]
                                       Karte am Hauptzweig frisch bauen; Dauer und Speicher als JSON auf stdout
     (tick rotiert vorher logs/doku-loop.log ab 5 MB nach .1, auch waehrend die Aufgabe hinein umleitet)
 
@@ -96,6 +96,9 @@ def _parser() -> argparse.ArgumentParser:
     schritt.add_argument("--graph-messen", action="store_true",
                          help="Karte am Hauptzweig frisch bauen, Dauer und Speicher als JSON auf stdout")
     b.add_argument("--spaces", metavar="A,B", help="diese Spaces statt doku.aufbau.spaces (nur lesende Befehle)")
+    b.add_argument("--zweig", metavar="REPO=ZWEIG", action="append",
+                   help="Bezugszweig eines Repos, wiederholbar, statt doku.aufbau.zweige (nur lesende Befehle); "
+                        "aeusseres Repo: =ZWEIG")
     return p
 
 
@@ -372,11 +375,28 @@ def _aufgabe(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
     return ag.zurueck(konfig, backend=backend, trocken=args.trocken, jetzt=jetzt)
 
 
+def _zweige_lesen(angaben: list[str]) -> dict[str, str]:
+    """`REPO=ZWEIG` je Angabe; getrennt wird am letzten `=` (in Zweignamen ungueltig)."""
+    zweige: dict[str, str] = {}
+    for angabe in angaben:
+        repo, trenner, name = angabe.rpartition("=")
+        if not trenner:
+            raise KonfigFehler(f"--zweig braucht die Form REPO=ZWEIG, nicht {angabe!r}")
+        if repo in zweige:
+            raise KonfigFehler(f"--zweig nennt das Repo {repo!r} mehrfach")
+        zweige[repo] = name
+    konfig_modul.zweige_pruefen(zweige, "--zweig")
+    return zweige
+
+
 def _aufbau_einstellung(konfig: Konfig, args: argparse.Namespace) -> AufbauEinstellung:
-    """Einstellung fuer lesende Befehle: `--spaces` ersetzt `doku.aufbau.spaces`; jeder Space muss konfiguriert sein."""
+    """Einstellung fuer lesende Befehle: `--spaces` ersetzt `doku.aufbau.spaces`, `--zweig` ersetzt
+    `doku.aufbau.zweige`; jeder Space muss konfiguriert sein."""
     e = einstellung(konfig)
     if args.spaces is not None:
         e = dataclasses.replace(e, spaces=tuple(s.strip() for s in args.spaces.split(",") if s.strip()))
+    if args.zweig is not None:
+        e = dataclasses.replace(e, zweige=tuple(_zweige_lesen(args.zweig).items()))
     if not e.spaces:
         raise KonfigFehler("keine Spaces: --spaces a,b angeben oder doku.aufbau.spaces setzen")
     unbekannt = sorted(set(e.spaces) - set(konfig.spaces))
@@ -393,7 +413,7 @@ def _graph_messen(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int
         if not frei:
             print("Sperre: ein anderer Lauf hält tick.lock – nicht gemessen", file=sys.stderr)
             return 2
-        hb = hauptbaum.bereitstellen(konfig, jetzt=_jetzt(w))
+        hb = hauptbaum.bereitstellen(konfig, jetzt=_jetzt(w), zweige=dict(e.zweige))
         start = time.perf_counter()
         bau = karte.neu_bauen(konfig, e, hb)
         dauer = time.perf_counter() - start

@@ -83,7 +83,8 @@ def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
 def _als_bau(graph: Graph, fehler: Mapping[str, int], e: AufbauEinstellung, hb: Hauptbaum) -> Bau:
     """Der Hinweis nennt den Stand des Repos, in dem der erste Space liegt (ohne Space: aussen)."""
     repo = _repo_von(hb, e.spaces[0]) if e.spaces else ""
-    art = "Hauptzweig" if hb.quelle.get(repo) == "hauptzweig" else "HEAD"
+    zweig = dict(hb.zweige).get(repo)
+    art = f"Zweig {zweig}" if zweig else "Hauptzweig" if hb.quelle.get(repo) == "hauptzweig" else "HEAD"
     return Bau(graph, f"{art} {hb.commits[repo][:7]}{', unvollständig' if fehler else ''}", fehler)
 
 
@@ -157,8 +158,9 @@ def _karte_des_loops(konfig: Konfig) -> tuple[Graph, str]:
 
 def karte(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, *,
           melden: Callable[[str], None] | None = None) -> tuple[Graph, str]:
-    """(Karte, Stand-Hinweis fuer die Seiten): `Hauptzweig <sha7>`, `HEAD <sha7>` (Repo ohne Hauptzweig der
-    Gegenstelle) oder `Stand des Loops <sha7>`; nach einem teilweise gescheiterten Bau mit `, unvollständig`.
+    """(Karte, Stand-Hinweis fuer die Seiten): `Hauptzweig <sha7>`, `Zweig <name> <sha7>` (Bezugszweig
+    eingestellt), `HEAD <sha7>` (Repo ohne Hauptzweig der Gegenstelle) oder `Stand des Loops <sha7>`; nach
+    einem teilweise gescheiterten Bau mit `, unvollständig`.
 
     Scheitert der Bau am Hauptbaum, gilt die Karte des Loops, ohne sie ein leerer Graph mit `KEINE_KARTE`; kein
     Fehler des Baus wird geworfen. `melden` bekommt je Aufruf hoechstens eine Zeile: den Grund des Rueckfalls oder die

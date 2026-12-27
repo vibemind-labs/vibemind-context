@@ -5,15 +5,19 @@ Der Aufbau-Schritt beschreibt dagegen den freigegebenen Code: je Checkout den Ha
 (`refs/remotes/origin/HEAD`). Ein Checkout ohne diesen Zeiger (kein `origin`, nie gesetzt, Ziel fehlt) bleibt bei
 seinem `HEAD`; `Hauptbaum.quelle` sagt je Checkout, was gilt.
 
+Die Einstellung `doku.aufbau.zweige` nennt je Repo einen anderen Bezugszweig (`refs/remotes/origin/<name>`), z. B. wenn
+der Hauptzweig eines Unter-Repos fast leer ist. Dafuer gibt es keinen Rueckfall: fehlt der Zweig oder das Repo, ist das
+`MessbaumFehler`.
+
 Neben dem Messbaum liegen im lokalen Ordner des Loops:
 
 - `hauptbaum-<hash>/`            die Worktrees, angelegt von `messbaum.baum_an` mit denselben Sicherheitsregeln
 - `hauptbaum-<hash>.json`        ihr Zustand
-- `hauptbaum-<hash>.geholt.json` letzter Holversuch je Checkout (repo-relativer Pfad -> Zeit)
+- `hauptbaum-<hash>.geholt.json` letzter Holversuch (repo-relativer Pfad -> Zeit; eingestellter Zweig: `<pfad>:<zweig>`)
 
-Der echte Checkout wird nur gelesen und geholt (`git fetch origin <zweig> --no-tags`, hoechstens alle 30 Minuten):
-kein Auschecken, kein Bewegen eines Zweigs, kein Schreiben in den Arbeitsbaum. Welche Submodule es gibt, bestimmt wie
-beim Messbaum der `HEAD` der echten Checkouts.
+Der echte Checkout wird nur gelesen und geholt (`git fetch origin <zweig> --no-tags`, je Zweig hoechstens alle 30
+Minuten): kein Auschecken, kein Bewegen eines Zweigs, kein Schreiben in den Arbeitsbaum. Welche Submodule es gibt,
+bestimmt wie beim Messbaum der `HEAD` der echten Checkouts.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from ..messbaum import (OHNE_LFS, MessbaumFehler, _git, _git_text, _initialisier
                         baum_an, hooks_bereitstellen, submodule_finden)
 from ..prozesse import run_mit_baumende
 from ..stand import _atomar, lokaler_ordner, repo_schluessel
+from .einstellung import einstellung
 
 __all__ = ["Hauptbaum", "abweichung", "bereitstellen", "geaenderte", "hauptzweig"]
 
@@ -47,8 +52,9 @@ class Hauptbaum:
     konfig: Konfig  # repo -> Wurzel des Hauptbaums, sonst wie `Messbaum.konfig`
     wurzel: Path
     commits: dict[str, str]  # repo-relativer Pfad ("" = aussen) -> ausgecheckter Commit
-    quelle: dict[str, str]  # repo-relativer Pfad -> "hauptzweig" | "head"
+    quelle: dict[str, str]  # repo-relativer Pfad -> "hauptzweig" | "zweig" (eingestellt) | "head"
     geholt: bool  # dieser Aufruf hat geholt, und kein Holen ist gescheitert
+    zweige: tuple[tuple[str, str], ...] = ()  # nur Repos mit eingestelltem Zweig: (repo-relativer Pfad, Zweigname)
 
 
 def _wurzel(konfig: Konfig) -> Path:
@@ -85,10 +91,19 @@ def _faellig(zuletzt: str | None, jetzt: datetime) -> bool:
     return not 0 <= alter < HOLEN_ABSTAND.total_seconds()
 
 
-def _holen(checkout: Path, zweig: str, hooks: Path, laufzeit: Callable[..., Any]) -> bool:
-    """Nur den Hauptzweig holen, ohne Hooks, LFS und Nachfragen; jeder Fehler -> False."""
+def _hol_argumente(name: str, *, eingestellt: bool) -> tuple[str, ...]:
+    """Argumente nach `fetch origin`. Ein eingestellter Zweig steht als voller Refspec da: so ist er nie eine Option,
+    und sein Stand landet auch dann unter `origin/`, wenn der Checkout nur einzelne Zweige verfolgt. `--force`, weil
+    Arbeitszweige umgeschrieben werden; sonst bliebe still der alte Stand (betrifft nur `refs/remotes/`)."""
+    if not eingestellt:
+        return name, "--no-tags"
+    return f"refs/heads/{name}:{FERN}origin/{name}", "--no-tags", "--force"
+
+
+def _holen(checkout: Path, was: tuple[str, ...], hooks: Path, laufzeit: Callable[..., Any]) -> bool:
+    """Nur den einen Zweig holen (`was` aus `_hol_argumente`), ohne Hooks, LFS und Nachfragen; jeder Fehler -> False."""
     argv = ["git", *OHNE_LFS, *NUR_HOLEN, "-c", f"core.hooksPath={hooks}", "-C", str(checkout),
-            "fetch", "origin", zweig.removeprefix("origin/"), "--no-tags"]
+            "fetch", "origin", *was]
     try:
         lauf = laufzeit(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=HOLEN_TIMEOUT_S,
                         env={**_umgebung(), **OHNE_NACHFRAGE})
@@ -97,27 +112,30 @@ def _holen(checkout: Path, zweig: str, hooks: Path, laufzeit: Callable[..., Any]
     return lauf.returncode == 0
 
 
-def _alle_holen(checkouts: Mapping[str, Path], zweige: Mapping[str, str], stempel: Path, hooks: Path,
+def _alle_holen(auftraege: Mapping[str, tuple[Path, tuple[str, ...]]], stempel: Path, hooks: Path,
                 jetzt: datetime, laufzeit: Callable[..., Any]) -> bool:
-    """Faellige Checkouts holen. Auch ein gescheiterter Versuch zaehlt fuer den Abstand (sonst kostete eine nicht
-    erreichbare Gegenstelle jeden Tick die volle Wartezeit)."""
+    """Faellige Auftraege (Schluessel im Zeitstempel -> Checkout, Hol-Argumente) ausfuehren. Auch ein gescheiterter
+    Versuch zaehlt fuer den Abstand (sonst kostete eine nicht erreichbare Gegenstelle jeden Tick die volle
+    Wartezeit)."""
     zeiten = _stempel_lesen(stempel)
-    faellig = [rel for rel in zweige if _faellig(zeiten.get(rel), jetzt)]
+    faellig = [k for k in auftraege if _faellig(zeiten.get(k), jetzt)]
     if not faellig:
         return False
-    ergebnisse = [_holen(checkouts[rel], zweige[rel], hooks, laufzeit) for rel in faellig]
-    neu = {rel: z for rel, z in zeiten.items() if rel in zweige} | {rel: jetzt.isoformat() for rel in faellig}
+    ergebnisse = [_holen(*auftraege[k], hooks, laufzeit) for k in faellig]
+    # junge Zeiten anderer Zweige bleiben (Messbefehl mit eigenen Zweigen); abgelaufene sagen nichts mehr
+    neu = {k: z for k, z in zeiten.items() if not _faellig(z, jetzt)} | {k: jetzt.isoformat() for k in faellig}
     _atomar(stempel, json.dumps(neu, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
     return all(ergebnisse)
 
 
 # ---------- Baum ----------
 
-def bereitstellen(konfig: Konfig, *, jetzt: datetime,
-                  laufzeit: Callable[..., Any] = run_mit_baumende) -> Hauptbaum:
+def bereitstellen(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = run_mit_baumende,
+                  zweige: Mapping[str, str] | None = None) -> Hauptbaum:
     """Hauptbaum auf den Hauptzweig jedes Checkouts bringen (ohne `origin/HEAD`: dessen `HEAD`). Scheitert das Holen,
-    gilt der letzte bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die Vorgabe
-    beendet bei Zeitueberschreitung den ganzen Prozessbaum. Wirft `MessbaumFehler`."""
+    gilt der letzte bekannte Stand. `laufzeit` fuehrt nur das Holen aus; die Vorgabe beendet bei Zeitueberschreitung
+    den ganzen Prozessbaum. `zweige` (geprueft wie `doku.aufbau.zweige`) ersetzt die Einstellung ganz. Wirft
+    `MessbaumFehler`, auch wenn ein eingestellter Zweig oder sein Repo fehlt; der Baum bleibt dann, wie er war."""
     repo = Path(konfig.repo)
     wurzel = _wurzel(konfig)
     _wurzel_pruefen(wurzel, repo)
@@ -128,19 +146,29 @@ def bereitstellen(konfig: Konfig, *, jetzt: datetime,
     subs, leer = submodule_finden(repo, hooks)
     koepfe = {"": (repo, kopf), **subs}
     checkouts = {rel: checkout for rel, (checkout, _) in koepfe.items()}
-    # nur Hauptzweige, deren Zeiger auf einen vorhandenen Stand fuehrt
-    zweige = {rel: z for rel, c in checkouts.items()
-              if (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
-    geholt = _alle_holen(checkouts, zweige, wurzel.with_name(f"{wurzel.name}.geholt.json"), hooks, jetzt, laufzeit)
+    eingestellt = dict(einstellung(konfig).zweige if zweige is None else zweige)
+    fremd = sorted(set(eingestellt) - set(checkouts))
+    if fremd:
+        raise MessbaumFehler(f"zweige:kein_repo:{', '.join(rel or '.' for rel in fremd)}")
+    # sonst nur Hauptzweige, deren Zeiger auf einen vorhandenen Stand fuehrt
+    bezug = {rel: f"origin/{name}" for rel, name in eingestellt.items()} | {
+        rel: z for rel, c in checkouts.items()
+        if rel not in eingestellt and (z := hauptzweig(c)) is not None and _commit(c, FERN + z, 30) is not None}
+    auftraege = {f"{rel}:{eingestellt[rel]}" if rel in eingestellt else rel:
+                 (checkouts[rel], _hol_argumente(z.removeprefix("origin/"), eingestellt=rel in eingestellt))
+                 for rel, z in bezug.items()}
+    geholt = _alle_holen(auftraege, wurzel.with_name(f"{wurzel.name}.geholt.json"), hooks, jetzt, laufzeit)
     ziele: dict[str, tuple[Path, str]] = {}
     quelle: dict[str, str] = {}
     for rel, (checkout, head) in koepfe.items():
-        stand = _commit(checkout, FERN + zweige[rel], 30) if rel in zweige else None
+        stand = _commit(checkout, FERN + bezug[rel], 30) if rel in bezug else None
+        if stand is None and rel in eingestellt:
+            raise MessbaumFehler(f"zweig_fehlt:{rel or '.'}:{eingestellt[rel]}")
         ziele[rel] = (checkout, stand or head)
-        quelle[rel] = "hauptzweig" if stand else "head"
+        quelle[rel] = "head" if stand is None else "zweig" if rel in eingestellt else "hauptzweig"
     _, aussen = ziele.pop("")
     baum = baum_an(konfig, wurzel, wurzel.with_name(f"{wurzel.name}.json"), aussen, ziele, leer)
-    return Hauptbaum(baum.konfig, baum.wurzel, baum.commits, quelle, geholt)
+    return Hauptbaum(baum.konfig, baum.wurzel, baum.commits, quelle, geholt, tuple(sorted(eingestellt.items())))
 
 
 # ---------- Vergleiche ----------
@@ -161,8 +189,8 @@ def geaenderte(checkout: Path, alt: str, neu: str, *, timeout: int = 30) -> list
 
 
 def abweichung(checkout: Path, zweig: str, *, timeout: int = 30) -> int | None:
-    """Zahl der Commits, die nur `HEAD` oder nur der Hauptzweig hat (`zweig` wie von `hauptzweig`); None, wenn der
-    Zweig unbekannt ist oder git scheitert."""
+    """Zahl der Commits, die nur `HEAD` oder nur der Bezugszweig hat (`zweig` wie von `hauptzweig`, bei einem
+    eingestellten Zweig `origin/<name>`); None, wenn der Zweig unbekannt ist oder git scheitert."""
     try:
         zahl = _git_text(checkout, "rev-list", "--count", f"HEAD...{FERN}{zweig}", "--", timeout=timeout)
     except MessbaumFehler:

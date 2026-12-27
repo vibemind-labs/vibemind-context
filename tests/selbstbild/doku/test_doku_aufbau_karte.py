@@ -9,7 +9,8 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from test_doku_aufbau_hauptbaum import JETZT, Repos, _commit, _git, _sha, repos  # noqa: F401  (Fixture `repos`)
+from test_doku_aufbau_hauptbaum import (JETZT, Repos, _commit, _git, _sha, repos,  # noqa: F401  (Fixture `repos`)
+                                       zweig_anlegen)
 
 from selbstbild.doku import __main__ as cli
 from selbstbild.doku import bauen, stand
@@ -347,3 +348,64 @@ def test_aufbau_ohne_modus_ist_ein_aufruffehler(welt, capsys):
 def test_speicher_spitze_ist_lesbar():
     wert = karte_modul.speicher_spitze_mb()
     assert wert is not None and 1 < wert < 1024 * 1024
+
+
+# ---------- Bezugszweig je Repo (Task 2b) ----------
+
+def test_hinweis_nennt_zweig(welt, bauten):
+    sha = zweig_anlegen(welt)
+    e = _einst(welt.konfig)
+    assert karte(welt.konfig, e, _hb(welt))[1] == f"Hauptzweig {welt.sha_origin_main[:7]}"
+    hb = bereitstellen(welt.konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
+    for _ in range(2):  # gebaut, dann gemerkt
+        graph, hinweis = karte(welt.konfig, e, hb)
+        assert hinweis == f"Zweig feat/x {sha[:7]}" and "sub/zweig_a.py" in _dateien(graph)
+    assert len(bauten) == 2  # anderer Commit im Repo des Space: neue Karte
+
+
+def test_hinweis_mit_zweig_behaelt_unvollstaendig(welt, extraktor_kaputt):
+    sha = zweig_anlegen(welt)
+    hb = bereitstellen(welt.konfig, jetzt=JETZT, zweige={"sub": "feat/x"})
+    assert karte(welt.konfig, _einst(welt.konfig), hb)[1] == f"Zweig feat/x {sha[:7]}, unvollständig"
+
+
+def test_hinweis_nur_beim_repo_des_ersten_space(welt):
+    """Eine Einstellung fuer ein anderes Repo (hier aussen) aendert den Hinweis nicht."""
+    _git(welt.aussen, "update-ref", "refs/remotes/origin/feat/y", "HEAD")
+    hb = bereitstellen(welt.konfig, jetzt=JETZT, zweige={"": "feat/y"})
+    assert hb.zweige == (("", "feat/y"),)
+    assert karte(welt.konfig, _einst(welt.konfig), hb)[1] == f"Hauptzweig {welt.sha_origin_main[:7]}"
+
+
+def test_cli_zweig_option(welt, capsys):
+    sha = zweig_anlegen(welt)
+    assert _messen(welt, "--spaces", "a", "--zweig", "sub=feat/x") == 0
+    daten = json.loads(capsys.readouterr().out)
+    assert daten["stand"] == f"Zweig feat/x {sha[:7]}"
+    assert daten.keys() == {"dauer_s", "speicher_mb", "knoten", "kanten", "stand", "fehlerpunkte"}
+
+
+def test_cli_zweig_ersetzt_die_regeldatei(welt, capsys):
+    datei = welt.aussen / "config" / "doku_loop.yaml"
+    with datei.open("a", encoding="utf-8") as f:
+        f.write("aufbau: {zweige: {sub: feat/x}}\n")
+    zweig_anlegen(welt)
+    zweig_anlegen(welt, "feat/y")
+    assert _messen(welt, "--spaces", "a") == 0
+    assert json.loads(capsys.readouterr().out)["stand"].startswith("Zweig feat/x ")
+    assert _messen(welt, "--spaces", "a", "--zweig", "sub=feat/y") == 0
+    assert json.loads(capsys.readouterr().out)["stand"].startswith("Zweig feat/y ")
+
+
+@pytest.mark.parametrize("mehr", [("kaputt",), ("sub=",), ("sub=-x",), ("../x=main",), ("sub=a", "sub=b")])
+def test_cli_ungueltiger_zweig_exit_2(welt, bauten, capsys, mehr):
+    assert _messen(welt, "--spaces", "a", *(f"--zweig={z}" for z in mehr)) == 2
+    aus = capsys.readouterr()
+    assert aus.out == "" and "--zweig" in aus.err and bauten == []
+
+
+@pytest.mark.parametrize("zweig", ["sub=feat/gibt-es-nicht", "sbu=main", "=main"])
+def test_cli_zweig_ohne_ziel_ist_ein_fehler(welt, bauten, capsys, zweig):
+    assert _messen(welt, "--spaces", "a", "--zweig", zweig) == 1
+    aus = capsys.readouterr()
+    assert aus.out == "" and "MessbaumFehler" in aus.err and bauten == []

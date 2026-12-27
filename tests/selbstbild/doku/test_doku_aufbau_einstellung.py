@@ -1,13 +1,14 @@
 """Selbstdoku Stufe 1, Task 1: Abschnitt `doku.aufbau` der Regeldatei (Vorgaben, Fenster, Pruefung)."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from doku_vm import VORLAGE
 
-from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung, im_fenster
+from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
 from selbstbild.doku.konfig import Konfig, KonfigFehler, aus_regeln
 
 
@@ -93,4 +94,41 @@ def test_karte_nur_zwei_werte(tmp_path):
 ])
 def test_falsche_werte_nennen_den_schluessel(tmp_path, wert, meldung):
     with pytest.raises(KonfigFehler, match=meldung):
+        _laden(tmp_path, wert)
+
+
+# ---------- Bezugszweig je Repo (Task 2b) ----------
+
+def test_zweige_aus_regeldatei(tmp_path):
+    e = einstellung(_laden(tmp_path, '{zweige: {sub: feat/x, "": v1.2_a, vibemind-os/spaces/b: main}}'))
+    assert e.zweige == (("sub", "feat/x"), ("", "v1.2_a"), ("vibemind-os/spaces/b", "main"))
+    assert zweig_fuer(e, "sub") == "feat/x" and zweig_fuer(e, "") == "v1.2_a"
+    assert zweig_fuer(e, "sub/innen") is None
+
+
+def test_ohne_zweige_kein_bezug(konfig):
+    e = einstellung(konfig)
+    assert e.zweige == () and zweig_fuer(e, "") is None
+
+
+def test_laengster_zweigname_ist_gueltig(tmp_path):
+    assert zweig_fuer(einstellung(_laden(tmp_path, f"{{zweige: {{sub: {'x' * 200}}}}}")), "sub") == "x" * 200
+
+
+@pytest.mark.parametrize("name", ["-x", "a..b", "a b", "", "x" * 201, "a//b", "a/", "a.lock", "/a", "a:b", "+a", "a\n",
+                                  "HEAD", "head"])
+def test_ungueltiger_zweigname_ist_konfigfehler(tmp_path, name):
+    with pytest.raises(KonfigFehler, match="aufbau.zweige"):
+        _laden(tmp_path, json.dumps({"zweige": {"sub": name}}))
+
+
+@pytest.mark.parametrize("pfad", ["../x", "/x", "x/", "a/../b", "a//b", "./a", "a\\b", "C:/x", " "])
+def test_ungueltiger_repo_pfad_ist_konfigfehler(tmp_path, pfad):
+    with pytest.raises(KonfigFehler, match="aufbau.zweige"):
+        _laden(tmp_path, json.dumps({"zweige": {pfad: "main"}}))
+
+
+@pytest.mark.parametrize("wert", ["{zweige: [a]}", "{zweige: null}", "{zweige: {sub: 7}}", "{zweige: {7: main}}"])
+def test_zweige_ist_eine_zuordnung_von_texten(tmp_path, wert):
+    with pytest.raises(KonfigFehler, match="aufbau.zweige"):
         _laden(tmp_path, wert)
