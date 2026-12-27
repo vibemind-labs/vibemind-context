@@ -14,10 +14,12 @@
     aufgabe --pruefen|--umschalten|--zurueck [--trocken]
                                       Windows-Aufgabe "VibeMind Doku-Loop" pruefen, auf diesen Loop umschalten
                                       (mit Sicherung des lokalen Zustands) oder zurueck (siehe aufgabe.py)
+    aufbau --graph-messen [--spaces a,b]
+                                      Karte am Hauptzweig frisch bauen; Dauer und Speicher als JSON auf stdout
     (tick rotiert vorher logs/doku-loop.log ab 5 MB nach .1, auch waehrend die Aufgabe hinein umleitet)
 
-Exit-Codes: 0 ok (auch uebersprungen), 1 Fehler, 2 Konfigfehler. Ausgabe deutsch, eine Zeile je Schritt; es werden
-nie Dateiinhalte oder Schluessel ausgegeben.
+Exit-Codes: 0 ok (auch uebersprungen), 1 Fehler, 2 Konfigfehler (bei `aufbau` auch: Sperre belegt). Ausgabe deutsch,
+eine Zeile je Schritt; es werden nie Dateiinhalte oder Schluessel ausgegeben.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +43,8 @@ import yaml
 from . import dienste, messbaum, messen, umschreiben
 from . import konfig as konfig_modul
 from . import tick as tk
+from .aufbau import hauptbaum, karte
+from .aufbau.einstellung import AufbauEinstellung, einstellung
 from .extraktoren.compose import compose_lesen
 from .konfig import Konfig, KonfigFehler
 
@@ -86,6 +91,11 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--trocken", action="store_true", help="jeden Schritt zeigen, nichts schreiben, nichts setzen")
     a.add_argument("--python", help="Python der neuen Aktion (Standard: das feste .venv-selbstbild in "
                                     "wt-fungus-gate1; nie sys.executable); muss selbstbild ohne PYTHONPATH laden")
+    b = unter.add_parser("aufbau", parents=[gemeinsam], help="Aufbau-Schritt (Selbstdoku)")
+    schritt = b.add_mutually_exclusive_group(required=True)
+    schritt.add_argument("--graph-messen", action="store_true",
+                         help="Karte am Hauptzweig frisch bauen, Dauer und Speicher als JSON auf stdout")
+    b.add_argument("--spaces", metavar="A,B", help="diese Spaces statt doku.aufbau.spaces (nur lesende Befehle)")
     return p
 
 
@@ -362,9 +372,46 @@ def _aufgabe(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
     return ag.zurueck(konfig, backend=backend, trocken=args.trocken, jetzt=jetzt)
 
 
+def _aufbau_einstellung(konfig: Konfig, args: argparse.Namespace) -> AufbauEinstellung:
+    """Einstellung fuer lesende Befehle: `--spaces` ersetzt `doku.aufbau.spaces`; jeder Space muss konfiguriert sein."""
+    e = einstellung(konfig)
+    if args.spaces is not None:
+        e = dataclasses.replace(e, spaces=tuple(s.strip() for s in args.spaces.split(",") if s.strip()))
+    if not e.spaces:
+        raise KonfigFehler("keine Spaces: --spaces a,b angeben oder doku.aufbau.spaces setzen")
+    unbekannt = sorted(set(e.spaces) - set(konfig.spaces))
+    if unbekannt:
+        raise KonfigFehler(f"Space nicht konfiguriert: {', '.join(unbekannt)}")
+    return e
+
+
+def _graph_messen(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
+    """Dauer (nur der Bau, ohne Holen und Auschecken) und Speicherspitze der Karte am Hauptzweig. Scheitert der Bau,
+    ist das ein Fehler: die Karte des Loops waere keine Messung."""
+    e = _aufbau_einstellung(konfig, args)
+    with tk.sperre(konfig.marker.parent) as frei:
+        if not frei:
+            print("Sperre: ein anderer Lauf hält tick.lock – nicht gemessen", file=sys.stderr)
+            return 2
+        hb = hauptbaum.bereitstellen(konfig, jetzt=_jetzt(w))
+        start = time.perf_counter()
+        graph, stand = karte.neu_bauen(konfig, e, hb)
+        dauer = time.perf_counter() - start
+    print(json.dumps({"dauer_s": round(dauer, 1), "speicher_mb": karte.speicher_spitze_mb(),
+                      "knoten": len(graph.knoten), "kanten": len(graph.kanten), "stand": stand},
+                     ensure_ascii=False, indent=1))
+    return 0
+
+
+def _aufbau(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int:
+    """Selbstdoku Stufe 1: ein Modus je Aufruf (Pflichtgruppe im Parser); bisher nur `--graph-messen`."""
+    return _graph_messen(konfig, args, w)
+
+
 BEFEHLE: dict[str, Callable[[Konfig, argparse.Namespace, Werkzeuge], int]] = {
     "tick": _tick, "seed": _seed, "messen": _messen, "render": _render, "graph-schlank": _graph_schlank,
     "dienste-seed": _dienste_seed, "status": _status, "aufgabe": _aufgabe,
+    "aufbau": _aufbau,
 }
 
 

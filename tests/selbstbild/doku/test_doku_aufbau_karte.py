@@ -1,0 +1,248 @@
+"""Selbstdoku Stufe 1, Task 3: Karte am Hauptzweig, Zwischenspeicher, Rueckfall auf die Karte des Loops, Messbefehl.
+Dieselben kleinen Git-Repos wie in Task 2 (aussen -> sub, `sub` auf einem Arbeitszweig)."""
+from __future__ import annotations
+
+import dataclasses
+import json
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from test_doku_aufbau_hauptbaum import JETZT, Repos, _commit, _git, _sha, repos  # noqa: F401  (Fixture `repos`)
+
+from selbstbild.doku import __main__ as cli
+from selbstbild.doku import bauen, stand
+from selbstbild.doku.aufbau import karte as karte_modul
+from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung
+from selbstbild.doku.aufbau.hauptbaum import Hauptbaum, bereitstellen
+from selbstbild.doku.aufbau.karte import karte
+from selbstbild.doku.graph import Graph, Kante, Knoten, kante_id
+from selbstbild.doku.konfig import Konfig
+
+DIENST = "def helfer():\n    return 1\n\n\ndef start():\n    return helfer()\n"
+
+
+def _einst(konfig: Konfig, **neu: Any) -> AufbauEinstellung:
+    return dataclasses.replace(einstellung(konfig), **{"spaces": ("a",), "karte": "hauptzweig", **neu})
+
+
+def _hb(r: Repos) -> Hauptbaum:
+    return bereitstellen(r.konfig, jetzt=JETZT)
+
+
+def _dateien(g: Graph) -> set[str]:
+    return {k.datei for k in g.knoten.values() if k.datei}
+
+
+def _speicher(konfig: Konfig) -> list[str]:
+    return sorted(p.name for p in stand.lokaler_ordner(konfig).glob("aufbau-karte-*"))
+
+
+def _loop_graph(r: Repos, commit: str = "c" * 40) -> Graph:
+    """Schlanker Graph des Loops, wie er im echten Checkout liegt."""
+    g = Graph(commit_aussen=commit)
+    g.knoten_hinzu(Knoten("space:a", "space", "a", space="a"))
+    g.speichern(r.aussen / "docs" / "graph" / "graph.json", "2026-12-27T00:00:00+00:00")
+    return g
+
+
+@pytest.fixture
+def welt(repos: Repos) -> Repos:  # noqa: F811
+    """`origin/main` von `sub` bekommt dienst.py; der Arbeitszweig bleibt ohne sie und hat neu.py."""
+    _commit(repos.gegenstelle, "dienst.py", DIENST)
+    _commit(repos.sub, "neu.py", "def neu():\n    return 2\n")
+    return dataclasses.replace(repos, sha_origin_main=_sha(repos.gegenstelle))
+
+
+@pytest.fixture
+def bauten(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Zaehlt die echten Graph-Bauten (je Bau die Space-Liste)."""
+    echt: Callable[..., Any] = bauen.graph_bauen
+    aufrufe: list[list[str]] = []
+
+    def gezaehlt(konfig: Konfig, spaces: list[str], *a: Any, **kw: Any) -> Any:
+        aufrufe.append(list(spaces))
+        return echt(konfig, spaces, *a, **kw)
+
+    monkeypatch.setattr(bauen, "graph_bauen", gezaehlt)
+    return aufrufe
+
+
+@pytest.fixture
+def bau_kaputt(monkeypatch: pytest.MonkeyPatch) -> None:
+    def wirft(*_: Any, **__: Any) -> Any:
+        raise bauen.BauFehler("kaputt")
+
+    monkeypatch.setattr(bauen, "graph_bauen", wirft)
+
+
+# ---------- Karte am Hauptzweig ----------
+
+def test_karte_am_hauptbaum_kennt_nur_dateien_des_hauptzweigs(welt):
+    hb = _hb(welt)
+    graph, hinweis = karte(welt.konfig, _einst(welt.konfig), hb)
+    assert "sub/dienst.py" in _dateien(graph) and "sub/neu.py" not in _dateien(graph)
+    assert [d for d in _dateien(graph) if not (hb.wurzel / d).exists()] == []
+    assert any(k.art == "ruft_auf" for k in graph.kanten.values())
+    assert hinweis == f"Hauptzweig {welt.sha_origin_main[:7]}"
+    assert graph.commit_aussen == _sha(welt.aussen)
+
+
+def test_ketten_und_ereignisse_kommen_aus_dem_hauptbaum(welt):
+    """Wie beim Loop: Hops aus dem committeten docs/graph/graph.json, Ereignisse frisch gelesen."""
+    basis = Graph()
+    for name in ("a", "b"):
+        basis.knoten_hinzu(Knoten(f"space:{name}", "space", name, space=name))
+    hop = kante_id("hop", "space:a", "space:b", "K1", 1)
+    basis.kante_hinzu(Kante(hop, "hop", "space:a", "space:b", "seed", attribute={"kette": "K1", "nr": 1}))
+    basis.speichern(welt.aussen / "docs" / "graph" / "graph.json", "x")
+    _commit(welt.aussen, "reg.yml", "spaces:\n  a:\n    events:\n      a.start: {tool: starten}\n")
+    _git(welt.aussen, "add", "docs")
+    _git(welt.aussen, "commit", "-q", "-m", "graph")
+    konfig = dataclasses.replace(
+        welt.konfig, ereignisse=({"yaml": "reg.yml", "pfad": "spaces.*.events", "werkzeug": "tool"},))
+    graph, _ = karte(konfig, _einst(konfig), bereitstellen(konfig, jetzt=JETZT))
+    assert hop in graph.kanten and "ereignis:a:a.start" in graph.knoten
+
+
+# ---------- Zwischenspeicher ----------
+
+def test_zweiter_aufruf_gleicher_commits_baut_nicht_neu(welt, bauten):
+    e, hb = _einst(welt.konfig), _hb(welt)
+    erst, h1 = karte(welt.konfig, e, hb)
+    zweit, h2 = karte(welt.konfig, e, hb)
+    assert bauten == [["a"]]
+    assert erst.digest() == zweit.digest() and h1 == h2
+    assert len(_speicher(welt.konfig)) == 1
+
+
+def test_neuer_commit_baut_neu_und_ersetzt_die_alte_datei(welt, bauten):
+    e, hb = _einst(welt.konfig), _hb(welt)
+    karte(welt.konfig, e, hb)
+    alt = _speicher(welt.konfig)
+    _commit(welt.aussen, "README.md", "neu\n")
+    karte(welt.konfig, e, _hb(welt))
+    assert len(bauten) == 2
+    assert len(_speicher(welt.konfig)) == 1 and _speicher(welt.konfig) != alt
+
+
+def test_andere_space_liste_ist_eine_andere_karte(welt, bauten):
+    konfig = dataclasses.replace(welt.konfig, spaces={
+        **welt.konfig.spaces, "b": dataclasses.replace(welt.konfig.spaces["a"], name="b")})
+    hb = bereitstellen(konfig, jetzt=JETZT)
+    karte(konfig, _einst(konfig), hb)
+    karte(konfig, _einst(konfig, spaces=("b", "a")), hb)
+    karte(konfig, _einst(konfig, spaces=("a", "b")), hb)  # Reihenfolge zaehlt nicht
+    assert bauten == [["a"], ["a", "b"]]
+
+
+def test_kaputte_zwischendatei_wird_neu_gebaut(welt, bauten):
+    e, hb = _einst(welt.konfig), _hb(welt)
+    karte(welt.konfig, e, hb)
+    (stand.lokaler_ordner(welt.konfig) / _speicher(welt.konfig)[0]).write_text("kaputt", encoding="utf-8")
+    graph, hinweis = karte(welt.konfig, e, hb)
+    assert len(bauten) == 2 and hinweis.startswith("Hauptzweig ") and "sub/dienst.py" in _dateien(graph)
+
+
+def test_nicht_speicherbare_karte_gilt_trotzdem(welt, monkeypatch):
+    def voll(*_: Any, **__: Any) -> None:
+        raise OSError("Platte voll")
+
+    hb = _hb(welt)
+    monkeypatch.setattr(Graph, "speichern", voll)
+    graph, hinweis = karte(welt.konfig, _einst(welt.konfig), hb)
+    assert hinweis.startswith("Hauptzweig ") and "sub/dienst.py" in _dateien(graph)
+
+
+# ---------- Rueckfall ----------
+
+def test_bau_scheitert_faellt_auf_loop_karte_zurueck(welt, bau_kaputt):
+    loop = _loop_graph(welt)
+    graph, hinweis = karte(welt.konfig, _einst(welt.konfig), _hb(welt))
+    assert hinweis == "Stand des Loops ccccccc" and graph.digest() == loop.digest()
+    assert _speicher(welt.konfig) == []
+
+
+def test_unbekannter_space_faellt_auf_loop_karte_zurueck(welt):
+    _loop_graph(welt)
+    assert karte(welt.konfig, _einst(welt.konfig, spaces=("fehlt",)), _hb(welt))[1] == "Stand des Loops ccccccc"
+
+
+def test_loop_karte_nimmt_den_passenden_vollgraph(welt, bauten):
+    """`karte: loop` baut nichts; Symbole und Stand kommen aus dem lokalen Vollgraph, wenn er zum Stand passt."""
+    _loop_graph(welt)
+    voll = Graph(commit_aussen="d" * 40)
+    voll.knoten_hinzu(Knoten("modul:sub/lib.py", "modul", "lib", space="a", datei="sub/lib.py"))
+    kennung = stand.vollgraph_kennung("d" * 40, None, "L1")
+    stand.vollgraph_schreiben(welt.konfig, voll, "x", kennung=kennung)
+    stand.stand_schreiben(welt.konfig, stand.Stand(vollgraph_kennung=kennung))
+    graph, hinweis = karte(welt.konfig, _einst(welt.konfig, karte="loop"), _hb(welt))
+    assert set(graph.knoten) == {"modul:sub/lib.py", "space:a"} and hinweis == "Stand des Loops ddddddd"
+    assert bauten == []
+
+
+@pytest.mark.parametrize("inhalt", [None, "kaputt"])
+def test_ohne_jede_karte_leerer_graph_mit_hinweis(welt, bau_kaputt, inhalt):
+    if inhalt is not None:
+        (welt.aussen / "docs" / "graph").mkdir(parents=True)
+        (welt.aussen / "docs" / "graph" / "graph.json").write_text(inhalt, encoding="utf-8")
+    graph, hinweis = karte(welt.konfig, _einst(welt.konfig), _hb(welt))
+    assert not graph.knoten and not graph.kanten and hinweis == "keine Karte verfügbar"
+
+
+# ---------- Messbefehl ----------
+
+def _messen(r: Repos, *mehr: str) -> int:
+    return cli.main(["aufbau", "--konfig", str(r.aussen / "config" / "doku_loop.yaml"), "--graph-messen", *mehr],
+                    werkzeuge={"jetzt": lambda: JETZT})
+
+
+def test_graph_messen_gibt_json(welt, bauten, capsys):
+    assert _messen(welt, "--spaces", "a") == 0
+    assert _messen(welt, "--spaces", "a") == 0  # misst immer einen frischen Bau
+    zeilen = capsys.readouterr().out
+    daten, ende = json.JSONDecoder().raw_decode(zeilen)
+    assert json.loads(zeilen[ende:]).keys() == daten.keys() == {"dauer_s", "speicher_mb", "knoten", "kanten", "stand"}
+    assert daten["dauer_s"] >= 0 and daten["speicher_mb"] > 1
+    assert daten["knoten"] > 0 and daten["kanten"] > 0
+    assert daten["stand"] == f"Hauptzweig {welt.sha_origin_main[:7]}"
+    assert len(bauten) == 2
+    assert not (stand.lokaler_ordner(welt.konfig) / stand.SPERRE_DATEI).exists()
+
+
+def test_graph_messen_ohne_lesbaren_speicher_ist_null(welt, monkeypatch, capsys):
+    monkeypatch.setattr(karte_modul, "speicher_spitze_mb", lambda: None)
+    assert _messen(welt, "--spaces", "a") == 0
+    assert json.loads(capsys.readouterr().out)["speicher_mb"] is None
+
+
+def test_graph_messen_bei_belegter_sperre_exit_2(welt, bauten, capsys):
+    with stand.sperre(stand.lokaler_ordner(welt.konfig)) as frei:
+        assert frei and _messen(welt, "--spaces", "a") == 2
+    aus = capsys.readouterr()
+    assert aus.out == "" and "Sperre" in aus.err and bauten == []
+
+
+def test_graph_messen_misst_nie_die_karte_des_loops(welt, bau_kaputt, capsys):
+    _loop_graph(welt)
+    assert _messen(welt, "--spaces", "a") == 1
+    aus = capsys.readouterr()
+    assert aus.out == "" and "BauFehler" in aus.err
+
+
+@pytest.mark.parametrize("mehr", [(), ("--spaces", " , "), ("--spaces", "a,fehlt")])
+def test_graph_messen_ohne_gueltige_spaces_exit_2(welt, bauten, capsys, mehr):
+    assert _messen(welt, *mehr) == 2
+    aus = capsys.readouterr()
+    assert aus.out == "" and "Konfigfehler" in aus.err and bauten == []
+
+
+def test_aufbau_ohne_modus_ist_ein_aufruffehler(welt, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["aufbau", str(welt.aussen)])
+    assert "--graph-messen" in capsys.readouterr().err
+
+
+def test_speicher_spitze_ist_lesbar():
+    wert = karte_modul.speicher_spitze_mb()
+    assert wert is not None and 1 < wert < 1024 * 1024
