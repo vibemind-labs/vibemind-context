@@ -172,6 +172,35 @@ def test_uebersprungene_ordner_erscheinen_nicht(baum, e):
     assert set(_lesen(baum, e)) == {"claw/a.py"}
 
 
+def test_ausschluss_namen_des_loops_werden_nicht_betreten(baum, e):
+    for name in ("claw/a.py", "claw/fremdcode/b.py", "dist/c.py"):
+        _schreibe(baum, name)
+    aus = einheiten(baum, "x", WURZEL, e, ausschluss_namen=frozenset({"fremdcode"}))
+    assert [u.rel for u in aus] == ["spaces/x/claw/a.py"]  # die eigene Liste (`dist`) gilt weiter
+
+
+def test_ausschluss_pfade_des_loops_werden_nicht_betreten(baum, e, monkeypatch):
+    for name in ("a.py", "fremd/b.py", "fremd/tief/c.py", "claw/fremd/d.py", "fremdling/e.py"):
+        _schreibe(baum, name)
+    betreten: list[str] = []
+    echt = os.scandir
+
+    def merken(pfad):
+        betreten.append(Path(pfad).name)
+        return echt(pfad)
+
+    monkeypatch.setattr(os, "scandir", merken)
+    aus = einheiten(baum, "x", WURZEL, e, ausschluss_pfade=frozenset({"spaces/x/fremd"}))
+    assert [u.rel for u in aus] == ["spaces/x/a.py", "spaces/x/claw/fremd/d.py", "spaces/x/fremdling/e.py"]
+    assert "tief" not in betreten and betreten.count("fremd") == 1  # nur `claw/fremd`
+
+
+def test_js_tests_sind_tests(baum, e):
+    for name in ("x.test.js", "x.spec.js", "x.js"):
+        _schreibe(baum, name)
+    assert _ausnahmen(baum, e) == {"x.test.js": "test", "x.spec.js": "test", "x.js": None}
+
+
 def test_symlinks_werden_nicht_verfolgt(baum, e):
     _schreibe(baum, "a.py")
     ziel = baum / "fremd"

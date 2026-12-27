@@ -14,12 +14,13 @@ import fnmatch
 import hashlib
 import os
 import stat
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ...funde.inventar import darf_oeffnen
 from ..konfig import STANDARD_AUSSCHLUSS_NAMEN
-from ..korpus import ist_testdatei
+from ..korpus import _pfad_ausgeschlossen, ist_testdatei
 from ..schluessel import schluessel_muster
 from .einstellung import AufbauEinstellung
 
@@ -28,7 +29,7 @@ __all__ = ["Einheit", "bereich_von", "einheiten"]
 WURZEL_BEREICH = "(Wurzel)"
 MAX_BYTES = 1024 * 1024  # ab dieser Groesse `zu_gross`
 AUSSCHLUSS_ORDNER = frozenset({*STANDARD_AUSSCHLUSS_NAMEN, ".next", "coverage"})
-_TEST_ENDEN = (".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx")
+_TEST_ENDEN = (".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.tsx", ".spec.js")
 _ERZEUGT_ENDEN = (".d.ts", ".min.js")
 _BOM = b"\xef\xbb\xbf"
 
@@ -62,14 +63,21 @@ def _ist_verknuepfung(pfad: str) -> bool:
         getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
 
 
-def _code_dateien(wurzel: Path, endungen: frozenset[str]) -> list[Path]:
+def _code_dateien(
+    wurzel: Path, endungen: frozenset[str], ausschluss_namen: Collection[str], ausschluss_pfade: Collection[str]
+) -> list[Path]:
     enden = tuple(x.lower() for x in endungen)
+    ordnernamen = AUSSCHLUSS_ORDNER.union(ausschluss_namen)
+    suffixe = [tuple(p.split("/")) for p in ausschluss_pfade]
     ergebnis: list[Path] = []
     for ordner, unterordner, namen in os.walk(
         wurzel, topdown=True, onerror=lambda _fehler: None, followlinks=False
     ):
         unterordner[:] = [
-            u for u in unterordner if u not in AUSSCHLUSS_ORDNER and not _ist_verknuepfung(os.path.join(ordner, u))
+            u for u in unterordner
+            if u not in ordnernamen
+            and not _pfad_ausgeschlossen(os.path.join(ordner, u), suffixe)
+            and not _ist_verknuepfung(os.path.join(ordner, u))
         ]
         ergebnis.extend(
             Path(ordner, n) for n in namen
@@ -139,10 +147,17 @@ def _einordnen(pfad: Path, innen: PurePosixPath, muster: tuple[str, ...]) -> tup
     return grund, None if grund == "nicht_lesbar" else hashlib.sha256(inhalt).hexdigest()
 
 
-def einheiten(baum: Path, space: str, wurzel_rel: str, e: AufbauEinstellung) -> list[Einheit]:
-    """Alle Code-Dateien des Space unter `baum/wurzel_rel`, sortiert nach `rel`, auch die ausgenommenen."""
+def einheiten(
+    baum: Path, space: str, wurzel_rel: str, e: AufbauEinstellung, *,
+    ausschluss_namen: Collection[str] = (), ausschluss_pfade: Collection[str] = (),
+) -> list[Einheit]:
+    """Alle Code-Dateien des Space unter `baum/wurzel_rel`, sortiert nach `rel`, auch die ausgenommenen.
+
+    `ausschluss_namen` und `ausschluss_pfade` sind die Felder der `Konfig` und gelten wie in `korpus.dateien`
+    (Ordnername bzw. Pfad-Suffix in ganzen Segmenten), zusaetzlich zu `AUSSCHLUSS_ORDNER`.
+    """
     ergebnis: list[Einheit] = []
-    for pfad in _code_dateien(baum / wurzel_rel, e.endungen):
+    for pfad in _code_dateien(baum / wurzel_rel, e.endungen, ausschluss_namen, ausschluss_pfade):
         rel = pfad.relative_to(baum).as_posix()
         ausnahme, fingerabdruck = _einordnen(pfad, _unter_wurzel(rel, wurzel_rel), e.ausschluss)
         ergebnis.append(Einheit(rel, space, bereich_von(rel, wurzel_rel), fingerabdruck, ausnahme))
