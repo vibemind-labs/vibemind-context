@@ -6,9 +6,9 @@ kommen aus dem im Hauptbaum committeten `docs/graph/graph.json` (so rekonstruier
 es, enthaelt die Karte nur die gebauten Spaces.
 
 Die Karte liegt nur lokal: `aufbau-karte-<hash>.json` im lokalen Ordner des Loops. Der Hash deckt die Space-Liste, den
-Commit jedes Repos, in dem einer dieser Spaces liegt, den Inhalt des Basis-Graphs und `KARTEN_FASSUNG`; andere Commits
-im aeusseren Repo (auch die des Loops) bauen nicht neu. Es bleibt nur die zuletzt gebaute. Aufrufer halten die Sperre
-des Loops.
+Commit und den eingestellten Zweig jedes Repos, in dem einer dieser Spaces liegt oder das in einem dieser Spaces liegt,
+den Inhalt des Basis-Graphs und `KARTEN_FASSUNG`; andere Commits im aeusseren Repo (auch die des Loops) bauen nicht neu.
+Es bleibt nur die zuletzt gebaute. Aufrufer halten die Sperre des Loops.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from .hauptbaum import Hauptbaum
 __all__ = ["Bau", "karte", "neu_bauen", "speicher_spitze_mb"]
 
 DATEI = "aufbau-karte-"
-KARTEN_FASSUNG = "1"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren aendert
+KARTEN_FASSUNG = "2"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren oder der Schluessel aendert
 KEINE_KARTE = "keine Karte verfügbar"
 MAX_GRUND = 200
 
@@ -69,12 +69,24 @@ def _repo_von(hb: Hauptbaum, space: str) -> str:
     return max((r for r in hb.commits if r and f"{wurzel}/".startswith(f"{r}/")), key=len, default="")
 
 
+def _repos_von(hb: Hauptbaum, spaces: list[str]) -> list[str]:
+    """Repos, deren Dateien in die Karte dieser Spaces eingehen: je Space das Repo seiner Wurzel und alle darunter."""
+    repos = {_repo_von(hb, n) for n in spaces}
+    for n in spaces:
+        wurzel = hb.konfig.spaces[n].wurzel
+        praefix = "" if wurzel in ("", ".") else f"{wurzel}/"
+        repos |= {r for r in hb.commits if r and r.startswith(praefix)}
+    return sorted(repos)
+
+
 def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
     spaces = sorted(set(e.spaces))
+    repos = _repos_von(hb, spaces)
     basis = hb.wurzel / GRAPH_JSON
     schluessel = json.dumps({
         "fassung": KARTEN_FASSUNG, "spaces": spaces,
-        "commits": {r: hb.commits[r] for r in (_repo_von(hb, n) for n in spaces)},
+        "commits": {r: hb.commits[r] for r in repos},
+        "zweige": {r: z for r, z in hb.zweige if r in repos},
         "basis": hashlib.sha256(basis.read_bytes()).hexdigest() if basis.is_file() else "fehlt",
     }, sort_keys=True)
     return lokaler_ordner(konfig) / f"{DATEI}{hashlib.sha256(schluessel.encode('utf-8')).hexdigest()[:12]}.json"

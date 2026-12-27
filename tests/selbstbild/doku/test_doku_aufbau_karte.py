@@ -6,10 +6,11 @@ import dataclasses
 import json
 from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
-from test_doku_aufbau_hauptbaum import (JETZT, Repos, _commit, _git, _sha, repos,  # noqa: F401  (Fixture `repos`)
+from test_doku_aufbau_hauptbaum import (JETZT, Repos, _commit, _git, _neu, _sha, repos,  # noqa: F401  (Fixture `repos`)
                                        zweig_anlegen)
 
 from selbstbild.doku import __main__ as cli
@@ -176,8 +177,8 @@ def test_neuer_commit_im_repo_des_space_baut_neu_und_ersetzt_die_alte_datei(welt
 def test_neue_fassung_der_extraktoren_baut_neu(welt, bauten, monkeypatch):
     e, hb = _einst(welt.konfig), _hb(welt)
     karte(welt.konfig, e, hb)
-    assert karte_modul.KARTEN_FASSUNG == "1"
-    monkeypatch.setattr(karte_modul, "KARTEN_FASSUNG", "2")
+    assert karte_modul.KARTEN_FASSUNG == "2"
+    monkeypatch.setattr(karte_modul, "KARTEN_FASSUNG", "3")
     karte(welt.konfig, e, hb)
     assert len(bauten) == 2
 
@@ -409,3 +410,49 @@ def test_cli_zweig_ohne_ziel_ist_ein_fehler(welt, bauten, capsys, zweig):
     assert _messen(welt, "--spaces", "a", "--zweig", zweig) == 1
     aus = capsys.readouterr()
     assert aus.out == "" and "MessbaumFehler" in aus.err and bauten == []
+
+
+# ---------- Repos unterhalb der Space-Wurzel im Schluessel (Nachtrag Task 2b) ----------
+
+@pytest.fixture
+def innen(welt: Repos, tmp_path: Path) -> Path:
+    """Gegenstelle von `sub/innen`, einem Submodul innerhalb des Space `a`; `feat/i` hat eine Datei mehr."""
+    gegenstelle = _neu(tmp_path / "q_innen", "i.py", DIENST)
+    _git(gegenstelle, "checkout", "-q", "-b", "feat/i")
+    _commit(gegenstelle, "nur_zweig.py", DIENST)
+    _git(gegenstelle, "checkout", "-q", "main")
+    _git(welt.sub, "submodule", "add", "-q", str(gegenstelle), "innen")
+    _git(welt.sub, "commit", "-q", "-m", "innen")
+    return gegenstelle
+
+
+def test_karte_mit_zweig_im_space_gilt_nicht_ohne_die_einstellung(welt, innen, bauten):
+    e = _einst(welt.konfig)
+    mit = bereitstellen(welt.konfig, jetzt=JETZT, zweige={"sub/innen": "feat/i"})
+    assert "sub/innen/nur_zweig.py" in _dateien(karte(welt.konfig, e, mit)[0])
+    dateien = _dateien(karte(welt.konfig, e, _hb(welt))[0])
+    assert "sub/innen/i.py" in dateien and "sub/innen/nur_zweig.py" not in dateien
+    assert len(bauten) == 2
+
+
+def test_neuer_commit_im_submodul_des_space_baut_neu(welt, innen, bauten):
+    e = _einst(welt.konfig)
+    karte(welt.konfig, e, _hb(welt))
+    karte(welt.konfig, e, _hb(welt))
+    assert len(bauten) == 1
+    _commit(innen, "frisch.py", DIENST)
+    hb = bereitstellen(welt.konfig, jetzt=JETZT + timedelta(minutes=31))
+    assert "sub/innen/frisch.py" in _dateien(karte(welt.konfig, e, hb)[0]) and len(bauten) == 2
+
+
+def test_schluessel_nennt_nur_repos_und_zweige_des_space(welt, innen):
+    """Auch bei gleichen Commits ist eine Einstellung im Space eine andere Karte; eine ausserhalb nicht."""
+    e, hb = _einst(welt.konfig), _hb(welt)
+
+    def pfad(*zweige: tuple[str, str]) -> Path:
+        return karte_modul._pfad(welt.konfig, e, dataclasses.replace(hb, zweige=zweige))
+
+    assert pfad(("", "feat/y")) == pfad()
+    assert len({pfad(), pfad(("sub", "main")), pfad(("sub/innen", "main"))}) == 3
+    fremd = dataclasses.replace(hb, commits={**hb.commits, "sub2": "a" * 40, "": "b" * 40})
+    assert karte_modul._pfad(welt.konfig, e, fremd) == pfad()
