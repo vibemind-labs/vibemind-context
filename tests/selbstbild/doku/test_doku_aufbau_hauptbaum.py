@@ -148,7 +148,8 @@ def test_holen_bringt_neuen_stand_der_gegenstelle(repos):
     laufzeit = Zaehler()
     hb = bereitstellen(repos.konfig, jetzt=JETZT + timedelta(minutes=30), laufzeit=laufzeit)
     assert hb.commits["sub"] == neu and (hb.wurzel / "sub" / "frisch.py").is_file()
-    assert [a[-4:] for a in laufzeit.aufrufe] == [["fetch", "origin", "main", "--no-tags"]]
+    assert [a[-4:] for a in laufzeit.aufrufe] == [
+        ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "--no-tags"]]
 
 
 @pytest.mark.parametrize("laufzeit", [fetch_scheitert, fetch_haengt])
@@ -533,3 +534,12 @@ def test_gesamtgrenze_des_holens_und_die_uebrigen_zuerst(viele):
     reihe = [_repo_von(viele, a) for a in laufzeit.aufrufe]
     assert reihe[0] == versucht[1] and reihe[2] == versucht[0] and set(reihe) == {"", "sub", "sub/innen"}
     assert hb.geholt is True
+
+
+@pytest.mark.parametrize("eingestellt", [False, True])
+def test_zweigname_wird_beim_holen_nie_zur_option(eingestellt):
+    """Der Name des Hauptzweigs kommt von der Gegenstelle (`origin/HEAD`): Beginnt er mit `-`, darf git ihn nicht als
+    Option lesen (`--upload-pack=...` fuehrte ein Programm aus). Als voller Refspec ist er immer ein Zweig."""
+    was = hauptbaum._hol_argumente("--upload-pack=boese", eingestellt=eingestellt)
+    assert was[0].lstrip("+") == "refs/heads/--upload-pack=boese:refs/remotes/origin/--upload-pack=boese"
+    assert all(a in ("--no-tags", "--force") for a in was[1:])
