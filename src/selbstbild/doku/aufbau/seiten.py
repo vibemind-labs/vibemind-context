@@ -82,10 +82,23 @@ def _dateizelle(name: str) -> str:
     return f"`{maskiert}`" if maskiert == name else maskiert
 
 
+_RANDSTRICH = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+
+
+def _ohne_randstrich(name: str) -> str:
+    """Der Editor von Rowboat liest `_name_` und `__name__` auch in einem Link als kursiv oder fett: der Link ist
+    dort kaputt, und beim Speichern wird `*name*` daraus. Ein `_`, das nicht zwischen zwei Buchstaben oder Ziffern
+    steht, wird deshalb `-`; am Rand faellt es weg. Bleibt nichts oder ein fuer Windows reservierter Name: `Ordner`
+    davor."""
+    klar = rowboat.sicherer_name(_RANDSTRICH.sub("-", name).strip("-"))
+    return f"Ordner-{klar.strip('_')}".rstrip("-") if klar.startswith("_") or klar.endswith("_") else klar
+
+
 def _seitennamen(namen: Iterable[str], belegt: Collection[str] = ()) -> dict[str, str]:
-    """Name -> Dateiname ohne `.md` aus `[A-Za-z0-9._-]`. Fallen mehrere zusammen (auch nur in Gross-/Kleinschreibung)
-    oder ist der Name `belegt`, bekommt jeder von ihnen einen kurzen Hash seines Originals."""
-    roh = {n: rowboat.sicherer_name(re.sub(r"[^A-Za-z0-9._-]", "_", "Wurzel" if n == WURZEL_BEREICH else n))
+    """Name -> Dateiname ohne `.md` aus `[A-Za-z0-9._-]`, mit `_` nur zwischen zwei Buchstaben oder Ziffern (siehe
+    `_ohne_randstrich`). Fallen mehrere zusammen (auch nur in Gross-/Kleinschreibung) oder ist der Name `belegt`,
+    bekommt jeder von ihnen einen kurzen Hash seines Originals."""
+    roh = {n: _ohne_randstrich(re.sub(r"[^A-Za-z0-9._-]", "_", "Wurzel" if n == WURZEL_BEREICH else n))
            for n in set(namen)}
     anzahl = Counter(x.casefold() for x in (*roh.values(), *belegt))
     return {n: name if anzahl[name.casefold()] == 1 else
