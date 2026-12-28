@@ -207,7 +207,24 @@ def test_teilung_zaehlt_tabellenzeilen_und_kennt_direkte_dateien():
     assert len(_tabelle(_ein_bereich({**eintraege, **ausgenommen})["Aufbau/sales-claw/claw.md"])) == 59
     s = _ein_bereich({**eintraege, "direkt.py": _fertig()})
     assert "– (direkt): 1 Dateien" in s["Aufbau/sales-claw/claw.md"]
-    assert _tabelle(s["Aufbau/sales-claw/claw/_direkt_.md"])[0][0] == "`claw/direkt.py`"
+    assert _tabelle(s["Aufbau/sales-claw/claw/direkt.md"])[0][0] == "`claw/direkt.py`"
+    assert "- [[Doku/Aufbau/sales-claw/claw/direkt]] – (direkt): 1 Dateien" in s["Aufbau/sales-claw/claw.md"]
+
+
+def test_seitennamen_ohne_unterstrich_am_rand():
+    """Der Editor von Rowboat liest `_name_` und `__name__` in einem Link als kursiv/fett: der Link ist dort kaputt
+    und wird beim Speichern zu `*name*` umgeschrieben. Ein Seitenname traegt deshalb `_` nur zwischen zwei
+    Buchstaben oder Ziffern."""
+    namen = seiten._seitennamen([seiten.DIREKT, "__tests__", "a_b", "x (alt)", "_", "con", "kern"])
+    assert namen[seiten.DIREKT] == "direkt" and namen["__tests__"] == "tests" and namen["a_b"] == "a_b"
+    assert namen["kern"] == "kern"
+    for name in namen.values():
+        assert name and re.fullmatch(r"[A-Za-z0-9.-]+(?:_[A-Za-z0-9.-]+)*", name), name
+        assert not re.search(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", name), name
+    assert len({n.casefold() for n in namen.values()}) == len(namen)
+    # faellt der bereinigte Name mit einem echten Ordner zusammen, bekommen beide den Hash-Zusatz
+    doppelt = seiten._seitennamen([seiten.DIREKT, "direkt"])
+    assert doppelt[seiten.DIREKT] != doppelt["direkt"] and all(n.startswith("direkt-") for n in doppelt.values())
 
 
 def test_dateinamen_bereinigt_und_eindeutig():
