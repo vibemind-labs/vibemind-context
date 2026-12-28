@@ -19,14 +19,20 @@ Ein unlesbares Manifest: keine Notiz wird geschrieben, Pruefpunkt `notizen_manif
 Neuaufsetzen die Datei loeschen). Sind `Prüfliste.md` oder `Index.md` von Hand geaendert, schreibt der Loop seine
 Fassung daneben (`Prüfliste (Loop).md`, `Index (Loop).md`) und nennt das im Kopf der jeweils anderen Datei, damit die
 Pruefliste nie einfriert.
-Rowboat-Fassung: der Editor von Rowboat schreibt eine Notiz um, sobald er sie speichert (ein Klick in den Text
-reicht): Wiki-Links bekommen `.md`, HTML-Kommentare fallen weg, Tabellen und Leerzeilen werden neu gesetzt. Das ist
-keine Hand-Aenderung. Neben dem Manifest liegt deshalb eine Begleitdatei (`notizen-<hash>.rowboat.json`, gleiche Form)
-mit dem Hash der Rowboat-Fassung (`_rowboat_fassung`) je geschriebener Notiz. Eine Datei, deren strenger Hash nicht
-zum Manifest passt, deren Rowboat-Fassung aber zur Begleitdatei, bleibt eine Notiz des Loops: sie wird aktualisiert
-oder entfernt wie sonst, und solange sich ihr Inhalt nicht aendert, bleibt Rowboats Schreibweise liegen (kein Hin und
-Her mit einem offenen Editor). Fehlt die Begleitdatei oder ist sie unlesbar, gilt nur der strenge Vergleich; sie
-fuellt sich mit jedem Lauf. Das Manifest selbst bleibt unveraendert, ein aelterer Loop liest es wie bisher.
+Rowboat-Fassung: der Editor von Rowboat schreibt eine Notiz um, sobald er sie speichert (ein Tastendruck im Text
+reicht): Wiki-Links bekommen `.md`, Zeilen mit einem HTML-Kommentar fallen weg, Tabellen und Leerzeilen werden neu
+gesetzt, maskierte Zeichen ausgeschrieben. Das ist keine Hand-Aenderung. Neben dem Manifest liegt deshalb eine
+Begleitdatei (`notizen-<hash>.rowboat.json`, gleiche Form) mit dem Hash der Rowboat-Fassung (`_rowboat_fassung`) je
+geschriebener Notiz. Eine Datei, deren strenger Hash nicht zum Manifest passt, deren Rowboat-Fassung aber zur
+Begleitdatei, bleibt eine Notiz des Loops: sie wird aktualisiert oder entfernt wie sonst, und solange sich ihr Inhalt
+nicht aendert, bleibt Rowboats Schreibweise liegen. Code-Bloecke, Woerter, Links, Zahlen und Einrueckung vergleicht
+auch die Rowboat-Fassung genau; ein HTML-Kommentar in der Datei zaehlt immer als Hand-Aenderung. Fehlt die Begleitdatei
+oder ist sie unlesbar, gilt nur der strenge Vergleich; sie fuellt sich mit jedem Lauf. Das Manifest selbst bleibt
+unveraendert, ein aelterer Loop liest es wie bisher (er stuft eine Notiz in Rowboats Schreibweise als von Hand ein).
+Grenzen: (1) Speichert ein offener Editor seinen alten Stand UEBER eine eben aktualisierte Notiz, gilt sie als von
+Hand. (2) Welche Schreibweise Rowboat fuer Tabellen mit `<br>` und fuer maskierte Zeichen waehlt, ist aus dem
+Quelltext gelesen, nicht an einer gespeicherten Seite gemessen; weicht es ab, gilt die Notiz als von Hand (nichts geht
+verloren). (3) `aufgabe.py` (Archiv, `--zurueck`) vergleicht weiter streng.
 Vor jedem Schreiben und Loeschen: der Pfad liegt nach `resolve()` im Notizordner, und kein Teil des Wegs ist ein
 Symlink oder Reparse-Point (Junction) -- solchen Wegen folgt der Loop nie. Geschrieben wird nur, was sich geaendert
 hat, atomar ueber eine Temp-Datei im selben Ordner. Dateinamen sind fuer Windows und Wiki-Links bereinigt; Kollisionen
@@ -54,6 +60,7 @@ Marker-Ordner, wie der Stand) und traegt Zeit, Commit und Datei fuer den Abschni
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -267,38 +274,50 @@ def _stabil_hash(text: str) -> str:
 
 # ---------- Rowboat-Fassung ----------
 
-_RB_KOMMENTAR = re.compile(r"<!--.*?-->", re.S)
+_RB_KOMMENTARZEILE = re.compile(r"<!--.*-->")
 _RB_WIKI_MD = re.compile(r"\[\[([^\]|\n]*?)\.md(?=\||\]\])")
-_RB_MASKIERT = re.compile(r"\\([!-/:-@\[-`{-~])")
-_RB_LISTE = re.compile(r"^[*+](?=\s)")
-_RB_LINIE = re.compile(r"[-*_]{3,}")
+_RB_ZAUN = re.compile(r"\s*(`{3,}|~{3,})")
+_RB_UMBRUCH = re.compile(r"<br\s*/?>", re.I)
 _RB_ZELLE_UM = re.compile(r"\s*\|\s*")
 _RB_TRENNZELLE = re.compile(r"(?<=\|):?-+:?(?=\|)")
 
 
-def _rowboat_fassung(text: str) -> str:
-    """Der stabile Text ohne alles, was der Editor von Rowboat beim Speichern von sich aus aendert: `.md` in
-    Wiki-Links, HTML-Kommentare, Maskierungen (`\\_`), `_`/`*` als Hervorhebung, Listenzeichen, Trennlinien, Satz der
-    Tabellen, Einrueckung, Leerzeichen am Zeilenende und Leerzeilen. Woerter, Links und Zahlen bleiben: wer die
-    aendert, hat von Hand geaendert."""
-    text = _RB_KOMMENTAR.sub("", _stabil(text).replace("\r\n", "\n"))
-    text = _RB_MASKIERT.sub(r"\1", _RB_WIKI_MD.sub(r"[[\1", text))
+def _rowboat_fassung(text: str, *, datei: bool = False) -> str:
+    """Der stabile Text ohne das, was der Editor von Rowboat beim Speichern von sich aus aendert: `.md` in
+    Wiki-Links, Leerzeilen, Leerzeichen am Zeilenende, als `&...;` maskierte Zeichen und der Satz der Tabellen
+    (Abstaende, Trennzeile, `\\|`, `<br>`). Zeilen, die nur ein HTML-Kommentar sind, entfernt Rowboat ganz: sie fallen
+    aus dem Text des Loops heraus, aber nie aus einer DATEI (`datei=True`) -- steht dort einer, hat ihn jemand von
+    Hand geschrieben. Code-Bloecke bleiben Zeile fuer Zeile, wie sie sind; Woerter, Links, Zahlen und Einrueckung
+    auch. Wer die aendert, hat von Hand geaendert."""
     aus: list[str] = []
-    for zeile in text.split("\n"):
-        zeile = _RB_LISTE.sub("-", zeile.strip())
-        if not zeile:
+    zaun: str | None = None
+    for zeile in _stabil(text).replace("\r\n", "\n").split("\n"):
+        zeile = zeile.rstrip()
+        knapp = zeile.strip()
+        if zaun is not None:
+            aus.append(zeile)
+            if knapp.startswith(zaun) and set(knapp) == {zaun[0]}:
+                zaun = None
             continue
-        if _RB_LINIE.fullmatch(zeile):
-            zeile = "---"
-        elif zeile.startswith("|"):
-            zeile = _RB_ZELLE_UM.sub("|", zeile)
-            zeile = _RB_TRENNZELLE.sub("-", zeile)
-        aus.append(zeile.replace("_", "*"))
+        offen = _RB_ZAUN.match(zeile)
+        if offen:
+            zaun = offen.group(1)
+            aus.append(zeile)
+            continue
+        if not knapp or (not datei and _RB_KOMMENTARZEILE.fullmatch(knapp)):
+            continue
+        zeile = html.unescape(_RB_WIKI_MD.sub(r"[[\1", zeile))
+        if knapp.startswith("|"):
+            zeile = _RB_UMBRUCH.sub(" ", zeile).replace("\\|", "|")
+            zeile = " ".join(_RB_TRENNZELLE.sub("-", _RB_ZELLE_UM.sub("|", zeile.strip())).split())
+        aus.append(zeile)
     return "\n".join(aus)
 
 
-def _rowboat_hash(text: str) -> str:
-    return hashlib.sha256(_rowboat_fassung(text).encode("utf-8")).hexdigest()
+def _rowboat_hash(text: str, *, datei: bool = False) -> str:
+    """`datei=False`: was aus einem Text des Loops wird, wenn Rowboat ihn speichert. `datei=True`: was in einer Datei
+    steht. Sind beide gleich, ist die Datei die Notiz des Loops in Rowboats Schreibweise."""
+    return hashlib.sha256(_rowboat_fassung(text, datei=datei).encode("utf-8")).hexdigest()
 
 
 def rowboat_fassung_pfad(manifest_pfad: Path | None) -> Path | None:
@@ -679,7 +698,7 @@ def _hash_von(pfad: Path) -> str | None:
 
 def _rowboat_hash_von(pfad: Path) -> str | None:
     try:
-        return _rowboat_hash(pfad.read_bytes().decode("utf-8", errors="replace"))
+        return _rowboat_hash(pfad.read_bytes().decode("utf-8", errors="replace"), datei=True)
     except OSError:
         return None
 
@@ -934,6 +953,7 @@ def notizen_schreiben(graph: Graph, pruefliste: Sequence[Pruefpunkt | Mapping[st
                 # ist stimmig (jeder Eintrag passt zu seiner Datei). Nicht bei der Uebernahme ohne Manifest: ein
                 # halbes Manifest beendete sie und machte die noch nicht besuchten markierten Notizen zu "Hand".
                 _manifest_schreiben(manifest_pfad, manifest)
+                _rowboat_schreiben(manifest_pfad, fassungen, manifest)
             geschrieben.append(basis / notiz.rel)
     soll |= set(zusatz_ausgefallen)
     weg = 0

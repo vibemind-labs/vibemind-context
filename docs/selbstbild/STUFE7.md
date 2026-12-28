@@ -139,6 +139,8 @@ Das ist der Ordner, in dem `doku.marker` liegt. `<repo>` und `<hash>` sind kurze
 
 Dem ganzen Loop gehören `tick.lock`, `messbaum-hooks-leer/` (muss leer bleiben), `pruefliste-<repo>.json` und `notizen-<repo>.json`. Diese Dateien nicht löschen.
 
+Neben `notizen-<repo>.json` liegt `notizen-<repo>.rowboat.json`. Mit ihr erkennt der Loop eine Notiz wieder, die der Editor von Rowboat beim Speichern umgeschrieben hat (Links mit `.md`, Kommentarzeilen weg, Tabellen neu gesetzt). Sie darf gelöscht werden: dann gilt wieder nur der strenge Vergleich, bis der nächste volle Tick sie neu füllt. Notizen, die in dieser Zeit in Rowboats Schreibweise vorliegen, gelten dann als von Hand geändert.
+
 ## Abbruchgründe
 
 Der Grund steht im Log des Loops (`Abbruch: …` oder eine eigene Zeile `Aufbau: …`) und bei `--einmal` im Feld `abbruch`. Es zählt der erste Grund. Nach `budget`, `budget:…`, `aufruf:…`, `pause`, `zeit` und einem nicht schreibbaren `speicher` wird trotzdem committet, was fertig ist. Bei `seiten` ist der Commit schon geschehen.
@@ -309,4 +311,5 @@ Wieder nach vorn geht es wie beim Ausrollen: erst der Code, dann der Block.
 - **Rechnername-Regel:** Sie lehnt auch Namen wie `threading.local` ab. Eine Datei, deren Beschreibung so etwas nennt, kann mit `unsauber:rechnername` zurückgestellt werden.
 - **Gleicher Inhalt:** Dateien mit gleichem Inhalt teilen sich einen gespeicherten Satz.
 - **Absätze der Stufen:** Der Absatz jeder Stufe liegt nur im lokalen Antwort-Speicher, im Repo steht nur ihre Kurzfassung. Geht der lokale Ordner verloren, werden die Absätze neu geschrieben, ein Aufruf je Stufe. Das gilt nicht für eine Stufe, die `zurueckgestellt` ist: Sie bleibt ohne Absatz, bis sich die Kurzfassung eines ihrer Kinder ändert. Die Sätze der Dateien sind committet und kosten nichts. Auch der letzte gute Absatz einer Stufe, deren Neuschreiben gescheitert ist, liegt nur dort.
+- **Von Rowboat gespeicherte Seiten:** Speichert der Editor von Rowboat eine Seite, bleibt sie eine Seite des Loops, solange nur die Schreibweise anders ist. Geändert gilt sie, sobald Wörter, Links, Zahlen, Einrückung oder ein Code-Block anders sind oder ein HTML-Kommentar dazukommt. Wie Rowboat Tabellen mit `<br>` und maskierte Zeichen schreibt, ist nur aus dem Quelltext gelesen; weicht es ab, gilt die Seite als von Hand geändert, und der Prüfpunkt `notiz_von_hand` erscheint. Speichert ein offener Editor seinen alten Stand über eine eben aktualisierte Seite, gilt sie ebenfalls als von Hand geändert.
 - **Verlorene Fehlversuche:** Kann ein Schritt nicht committen, gehen seine gezählten Fehlversuche verloren. Nach einem gescheiterten Commit begrenzt die Pause die Wiederholungen.
