@@ -524,7 +524,8 @@ def seite_erzaehlen(auftrag: SeitenAuftrag, konfig: Any, *, agent: str, laufzeit
 
 def zustand(auftrag: SeitenAuftrag, schreiber: rowboat.Schreiber | None) -> tuple[str, str | None]:
     """`(zustand, erzaehlter Text)`: `aktuell` (eigene erzaehlte Seite mit gleichem Grundlage-Digest; der Text kommt
-    mit), `geaendert` (eigene erzaehlte Seite, anderer Digest), `neu` (noch nie erzaehlt: keine Datei oder eine eigene
+    mit), `geaendert` (eigene erzaehlte Seite, anderer Digest), `liegt` (eigene erzaehlte Seite mit gleichem Digest in
+    Rowboats Schreibweise: der Trenner fehlt, der Text laesst sich nicht herausloesen -- sie bleibt, wie sie ist), `neu` (noch nie erzaehlt: keine Datei oder eine eigene
     Datei ohne erzaehlten Teil, z. B. die alte Space-Notiz), `hand` (Datei, die der Loop nicht ueberschreiben darf)
     oder `umgeleitet` (kein sicherer Weg, kein Schreiber)."""
     if schreiber is None:
@@ -543,9 +544,12 @@ def zustand(auftrag: SeitenAuftrag, schreiber: rowboat.Schreiber | None) -> tupl
     if not kopf or str(kopf.get(rowboat.MARKER_SCHLUESSEL, "")) != MARKER:
         return "neu", None
     body = erzaehlt_aus(text)
+    gleich = str(kopf.get("grundlage", "")) == auftrag.grundlage_digest
     if body is None:
+        if schreiber.von_rowboat(auftrag.pfad):  # erzaehlte Seite, deren Trenner Rowboat beim Speichern entfernt hat
+            return ("liegt" if gleich else "geaendert"), None
         return "neu", None
-    if str(kopf.get("grundlage", "")) == auftrag.grundlage_digest:
+    if gleich:
         return "aktuell", body
     return "geaendert", None
 
@@ -640,6 +644,11 @@ def seiten_lauf(auftraege: Sequence[SeitenAuftrag], schreiber: rowboat.Schreiber
             else:
                 erg.zusatz.append(_mit_text(a, body))
                 erg.vorhanden.append(a.pfad)
+            fehl.pop(a.pfad, None)
+            continue
+        if z == "liegt":  # in Rowboats Schreibweise, Grundlage unveraendert: kein Aufruf, die Datei bleibt stehen
+            erg.ausgefallen.append(a.pfad)
+            erg.vorhanden.append(a.pfad)
             fehl.pop(a.pfad, None)
             continue
         if z in ("hand", "umgeleitet"):

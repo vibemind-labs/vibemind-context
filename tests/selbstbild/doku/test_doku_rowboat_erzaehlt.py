@@ -508,6 +508,31 @@ def test_erzaehlte_seite_von_hand_geaendert(konfig, tmp_path):
     assert abo.prompts == [] and seite.read_bytes() == hand and [p.art for p in pp] == ["notiz_von_hand"]
 
 
+def test_von_rowboat_umgeschriebene_erzaehlte_seite_kostet_keinen_aufruf(konfig, tmp_path):
+    """Rowboat entfernt beim Speichern den Trenner (ein HTML-Kommentar). Die Seite gilt weiter als erzaehlt: kein
+    Aufruf, nichts geschrieben, nicht `noch nie erzaehlt`. Erst eine neue Grundlage laesst sie neu erzaehlen."""
+    from test_doku_rowboat import _umschreiben_wie_rowboat
+    wissen = tmp_path / "wissen"
+    plan = _nur(rz.seiten_plan(_g(), _doku()), "Spaces/a.md")
+    _lauf(konfig, wissen, plan, abo=Abo())
+    seite = wissen / "Doku" / "Spaces" / "a.md"
+    assert rz.TRENNER in _lesen(seite)
+    von_rowboat = _umschreiben_wie_rowboat(seite)
+    assert rz.TRENNER not in _lesen(seite)
+    abo = Abo()
+    erg, geschrieben, pp = _lauf(konfig, wissen, plan, abo=abo)
+    assert abo.prompts == [] and seite.read_bytes() == von_rowboat and pp == [] and seite not in geschrieben
+    assert erg.nie_geschrieben == 0 and erg.zustaende["Spaces/a.md"] == "liegt"
+    s = rb.schreiber_fuer(wissen, "Doku", wissen.parent / "m.json", ())
+    assert rz.offen_zahl(plan, s, {}) == 0
+    # neue Grundlage: ein Aufruf, die Seite kommt in der Schreibweise des Loops zurueck
+    neu = _nur(rz.seiten_plan(_g(), _doku(**{DOKU_A: [_a(DOKU_A, 3, "Anders.")]})), "Spaces/a.md")
+    abo = Abo()
+    erg, geschrieben, pp = _lauf(konfig, wissen, neu, abo=abo)
+    assert len(abo.prompts) == 1 and seite in geschrieben and rz.TRENNER in _lesen(seite)
+    assert not [p for p in pp if p.art == "notiz_von_hand"]
+
+
 def test_wiederverwendung_ohne_aufruf(konfig, tmp_path):
     """Gleiche Grundlage, aber neuer Anhang (Hop-Zustand) und neue Belege (Commit): die Seite wird mit dem schon
     erzaehlten Text neu zusammengesetzt -- ohne Aufruf."""

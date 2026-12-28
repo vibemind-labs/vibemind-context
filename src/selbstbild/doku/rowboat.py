@@ -19,6 +19,20 @@ Ein unlesbares Manifest: keine Notiz wird geschrieben, Pruefpunkt `notizen_manif
 Neuaufsetzen die Datei loeschen). Sind `Prüfliste.md` oder `Index.md` von Hand geaendert, schreibt der Loop seine
 Fassung daneben (`Prüfliste (Loop).md`, `Index (Loop).md`) und nennt das im Kopf der jeweils anderen Datei, damit die
 Pruefliste nie einfriert.
+Rowboat-Fassung: der Editor von Rowboat schreibt eine Notiz um, sobald er sie speichert (ein Tastendruck im Text
+reicht): Wiki-Links bekommen `.md`, Zeilen mit einem HTML-Kommentar fallen weg, Tabellen und Leerzeilen werden neu
+gesetzt, maskierte Zeichen ausgeschrieben. Das ist keine Hand-Aenderung. Neben dem Manifest liegt deshalb eine
+Begleitdatei (`notizen-<hash>.rowboat.json`, gleiche Form) mit dem Hash der Rowboat-Fassung (`_rowboat_fassung`) je
+geschriebener Notiz. Eine Datei, deren strenger Hash nicht zum Manifest passt, deren Rowboat-Fassung aber zur
+Begleitdatei, bleibt eine Notiz des Loops: sie wird aktualisiert oder entfernt wie sonst, und solange sich ihr Inhalt
+nicht aendert, bleibt Rowboats Schreibweise liegen. Code-Bloecke, Woerter, Links, Zahlen und Einrueckung vergleicht
+auch die Rowboat-Fassung genau; ein HTML-Kommentar in der Datei zaehlt immer als Hand-Aenderung. Fehlt die Begleitdatei
+oder ist sie unlesbar, gilt nur der strenge Vergleich; sie fuellt sich mit jedem Lauf. Das Manifest selbst bleibt
+unveraendert, ein aelterer Loop liest es wie bisher (er stuft eine Notiz in Rowboats Schreibweise als von Hand ein).
+Grenzen: (1) Speichert ein offener Editor seinen alten Stand UEBER eine eben aktualisierte Notiz, gilt sie als von
+Hand. (2) Welche Schreibweise Rowboat fuer Tabellen mit `<br>` und fuer maskierte Zeichen waehlt, ist aus dem
+Quelltext gelesen, nicht an einer gespeicherten Seite gemessen; weicht es ab, gilt die Notiz als von Hand (nichts geht
+verloren). (3) `aufgabe.py` (Archiv, `--zurueck`) vergleicht weiter streng.
 Vor jedem Schreiben und Loeschen: der Pfad liegt nach `resolve()` im Notizordner, und kein Teil des Wegs ist ein
 Symlink oder Reparse-Point (Junction) -- solchen Wegen folgt der Loop nie. Geschrieben wird nur, was sich geaendert
 hat, atomar ueber eine Temp-Datei im selben Ordner. Dateinamen sind fuer Windows und Wiki-Links bereinigt; Kollisionen
@@ -46,6 +60,7 @@ Marker-Ordner, wie der Stand) und traegt Zeit, Commit und Datei fuer den Abschni
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -255,6 +270,73 @@ def _sicher(basis: Path, pfad: Path) -> bool:
 
 def _stabil_hash(text: str) -> str:
     return hashlib.sha256(_stabil(text).encode("utf-8")).hexdigest()
+
+
+# ---------- Rowboat-Fassung ----------
+
+_RB_KOMMENTARZEILE = re.compile(r"<!--.*-->")
+_RB_WIKI_MD = re.compile(r"\[\[([^\]|\n]*?)\.md(?=\||\]\])")
+_RB_ZAUN = re.compile(r"\s*(`{3,}|~{3,})")
+_RB_UMBRUCH = re.compile(r"<br\s*/?>", re.I)
+_RB_ZELLE_UM = re.compile(r"\s*\|\s*")
+_RB_TRENNZELLE = re.compile(r"(?<=\|):?-+:?(?=\|)")
+
+
+def _rowboat_fassung(text: str, *, datei: bool = False) -> str:
+    """Der stabile Text ohne das, was der Editor von Rowboat beim Speichern von sich aus aendert: `.md` in
+    Wiki-Links, Leerzeilen, Leerzeichen am Zeilenende, als `&...;` maskierte Zeichen und der Satz der Tabellen
+    (Abstaende, Trennzeile, `\\|`, `<br>`). Zeilen, die nur ein HTML-Kommentar sind, entfernt Rowboat ganz: sie fallen
+    aus dem Text des Loops heraus, aber nie aus einer DATEI (`datei=True`) -- steht dort einer, hat ihn jemand von
+    Hand geschrieben. Code-Bloecke bleiben Zeile fuer Zeile, wie sie sind; Woerter, Links, Zahlen und Einrueckung
+    auch. Wer die aendert, hat von Hand geaendert."""
+    aus: list[str] = []
+    zaun: str | None = None
+    for zeile in _stabil(text).replace("\r\n", "\n").split("\n"):
+        zeile = zeile.rstrip()
+        knapp = zeile.strip()
+        if zaun is not None:
+            aus.append(zeile)
+            if knapp.startswith(zaun) and set(knapp) == {zaun[0]}:
+                zaun = None
+            continue
+        offen = _RB_ZAUN.match(zeile)
+        if offen:
+            zaun = offen.group(1)
+            aus.append(zeile)
+            continue
+        if not knapp or (not datei and _RB_KOMMENTARZEILE.fullmatch(knapp)):
+            continue
+        zeile = html.unescape(_RB_WIKI_MD.sub(r"[[\1", zeile))
+        if knapp.startswith("|"):
+            zeile = _RB_UMBRUCH.sub(" ", zeile).replace("\\|", "|")
+            zeile = " ".join(_RB_TRENNZELLE.sub("-", _RB_ZELLE_UM.sub("|", zeile.strip())).split())
+        aus.append(zeile)
+    return "\n".join(aus)
+
+
+def _rowboat_hash(text: str, *, datei: bool = False) -> str:
+    """`datei=False`: was aus einem Text des Loops wird, wenn Rowboat ihn speichert. `datei=True`: was in einer Datei
+    steht. Sind beide gleich, ist die Datei die Notiz des Loops in Rowboats Schreibweise."""
+    return hashlib.sha256(_rowboat_fassung(text, datei=datei).encode("utf-8")).hexdigest()
+
+
+def rowboat_fassung_pfad(manifest_pfad: Path | None) -> Path | None:
+    """Begleitdatei des Manifests: rel -> Hash der Rowboat-Fassung."""
+    return None if manifest_pfad is None else Path(manifest_pfad).with_suffix(".rowboat.json")
+
+
+def _rowboat_laden(manifest_pfad: Path | None) -> dict[str, str]:
+    """Fehlt die Begleitdatei oder ist sie unlesbar: leer, dann gilt nur der strenge Vergleich."""
+    geladen = _manifest_laden(rowboat_fassung_pfad(manifest_pfad))
+    return {} if isinstance(geladen, str) else dict(geladen)
+
+
+def _rowboat_schreiben(manifest_pfad: Path | None, fassungen: Mapping[str, str], manifest: Mapping[str, str]) -> None:
+    """Nur Eintraege zu Notizen des Manifests. Scheitert das Schreiben, bleibt es beim strengen Vergleich."""
+    try:
+        _manifest_schreiben(rowboat_fassung_pfad(manifest_pfad), {r: h for r, h in fassungen.items() if r in manifest})
+    except OSError:
+        pass
 
 
 def _unter(wurzel: Path, rel: str) -> Path:
@@ -614,6 +696,13 @@ def _hash_von(pfad: Path) -> str | None:
         return None
 
 
+def _rowboat_hash_von(pfad: Path) -> str | None:
+    try:
+        return _rowboat_hash(pfad.read_bytes().decode("utf-8", errors="replace"), datei=True)
+    except OSError:
+        return None
+
+
 def _kopf_lauf(pfad: Path) -> str | None:
     try:
         daten = _frontmatter(Path(pfad).read_bytes()[:4096].decode("utf-8", errors="replace"))
@@ -638,9 +727,19 @@ class Schreiber:
     """Entscheidet je Notiz: schreiben | gleich | hand | umgeleitet (siehe Moduldoku). Oeffentlich (Task 8), damit
     weitere Seiten denselben Manifest-Schreibschutz nutzen; Verhalten unveraendert."""
 
-    def __init__(self, basis: Path, manifest: dict[str, str], uebernahme: bool, bekannte_laeufe: Collection[str]):
+    def __init__(self, basis: Path, manifest: dict[str, str], uebernahme: bool, bekannte_laeufe: Collection[str],
+                 rowboat: dict[str, str] | None = None):
         self.basis, self.manifest, self.uebernahme = basis, manifest, uebernahme
         self.bekannte = set(bekannte_laeufe)
+        self.rowboat = {} if rowboat is None else rowboat  # rel -> Hash der Rowboat-Fassung (Begleitdatei)
+
+    def von_rowboat(self, rel: str) -> bool:
+        """Die Datei unter `rel` ist die zuletzt geschriebene Notiz in Rowboats Schreibweise (siehe Moduldoku)."""
+        return rel in self.manifest and rel in self.rowboat and _rowboat_hash_von(self.basis / rel) == self.rowboat[rel]
+
+    def unveraendert(self, rel: str) -> bool:
+        """Die Datei unter `rel` ist noch die Notiz des Loops: streng gleich oder nur von Rowboat umgeschrieben."""
+        return rel in self.manifest and (_hash_von(self.basis / rel) == self.manifest[rel] or self.von_rowboat(rel))
 
     def entscheiden(self, rel: str, text: str) -> str:
         pfad = self.basis / rel
@@ -652,7 +751,11 @@ class Schreiber:
         if aktuell is not None and aktuell == _stabil_hash(text):
             return "gleich"
         if rel in self.manifest:
-            return "schreiben" if aktuell == self.manifest[rel] else "hand"
+            if aktuell == self.manifest[rel]:
+                return "schreiben"
+            if self.von_rowboat(rel):  # Rowboats Schreibweise bleibt liegen, solange der Inhalt derselbe ist
+                return "gleich" if self.rowboat[rel] == _rowboat_hash(text) else "schreiben"
+            return "hand"
         if self.uebernahme and vom_loop(pfad) and _kopf_lauf(pfad) in self.bekannte:
             return "schreiben"
         return "hand"
@@ -665,7 +768,7 @@ class Schreiber:
         if not _sicher(self.basis, pfad) or not os.path.lexists(pfad):
             return False
         if rel in self.manifest:
-            return _hash_von(pfad) == self.manifest[rel]
+            return self.unveraendert(rel)
         return self.uebernahme and vom_loop(pfad) and _kopf_lauf(pfad) in self.bekannte
 
     def text(self, rel: str) -> str | None:
@@ -694,7 +797,8 @@ def schreiber_fuer(wurzel: Path, ordner: str, manifest_pfad: Path | None,
     geladen = _manifest_laden(manifest_pfad)
     if geladen == KAPUTT:
         return None
-    return Schreiber(basis, {} if isinstance(geladen, str) else dict(geladen), geladen == FEHLT, bekannte_laeufe)
+    return Schreiber(basis, {} if isinstance(geladen, str) else dict(geladen), geladen == FEHLT, bekannte_laeufe,
+                     _rowboat_laden(manifest_pfad))
 
 
 _Schreiber = Schreiber  # alter Name
@@ -760,7 +864,8 @@ def notizen_schreiben(graph: Graph, pruefliste: Sequence[Pruefpunkt | Mapping[st
         return []
     uebernahme = geladen == FEHLT
     manifest: dict[str, str] = {} if isinstance(geladen, str) else dict(geladen)
-    s = Schreiber(basis, manifest, uebernahme, bekannte_laeufe)
+    fassungen = _rowboat_laden(manifest_pfad)
+    s = Schreiber(basis, manifest, uebernahme, bekannte_laeufe, fassungen)
 
     commits, spitzen = commits or {}, spitzen or {}
     aus = _Ausblendung.aus(vermerke)
@@ -832,19 +937,23 @@ def notizen_schreiben(graph: Graph, pruefliste: Sequence[Pruefpunkt | Mapping[st
             umgeleitet += 1
         elif entscheid == "gleich":
             manifest[notiz.rel] = _stabil_hash(notiz.text)
+            fassungen[notiz.rel] = _rowboat_hash(notiz.text)
         elif entscheid == "hand":
             von_hand.append(notiz.rel)  # nicht (mehr) vom Loop: stehen lassen
             manifest.pop(notiz.rel, None)
+            fassungen.pop(notiz.rel, None)
         else:
             if not trocken:
                 _atomar(basis / notiz.rel, notiz.text.encode("utf-8"))
             manifest[notiz.rel] = _stabil_hash(notiz.text)
+            fassungen[notiz.rel] = _rowboat_hash(notiz.text)
             if not trocken and not uebernahme:
                 # Final-Fix M3: Manifest nach jeder geschriebenen Notiz/Seite -- ein Kill mitten im Lauf macht eine
                 # schon geschriebene Seite sonst im naechsten Lauf zur falschen "von Hand"-Seite. Jeder Zwischenstand
                 # ist stimmig (jeder Eintrag passt zu seiner Datei). Nicht bei der Uebernahme ohne Manifest: ein
                 # halbes Manifest beendete sie und machte die noch nicht besuchten markierten Notizen zu "Hand".
                 _manifest_schreiben(manifest_pfad, manifest)
+                _rowboat_schreiben(manifest_pfad, fassungen, manifest)
             geschrieben.append(basis / notiz.rel)
     soll |= set(zusatz_ausgefallen)
     weg = 0
@@ -853,10 +962,12 @@ def notizen_schreiben(graph: Graph, pruefliste: Sequence[Pruefpunkt | Mapping[st
     else:
         for rel in sorted(set(manifest) - soll):
             pfad = basis / rel
-            bekannt = manifest.pop(rel)
+            noch_eigen = _sicher(basis, pfad) and os.path.lexists(pfad) and s.unveraendert(rel)
+            manifest.pop(rel)
+            fassungen.pop(rel, None)
             if not _sicher(basis, pfad) or not os.path.lexists(pfad):
                 continue
-            if _hash_von(pfad) != bekannt:
+            if not noch_eigen:
                 von_hand.append(rel)
                 continue
             if trocken:
@@ -868,6 +979,7 @@ def notizen_schreiben(graph: Graph, pruefliste: Sequence[Pruefpunkt | Mapping[st
                 pass
     if not trocken:
         _manifest_schreiben(manifest_pfad, manifest)
+        _rowboat_schreiben(manifest_pfad, fassungen, manifest)
     for rel in dict.fromkeys(von_hand):
         gemeldet.append(Pruefpunkt("notiz_von_hand", f"{ordner}/{rel} wurde von Hand angelegt oder geändert; "
                                    "der Loop lässt sie stehen und aktualisiert sie nicht mehr",

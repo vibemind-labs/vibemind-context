@@ -6,6 +6,7 @@ Notizen gehen in einen tmp-Wissensordner, Urteile laufen gegen das tmp-Git-Fixtu
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -758,3 +759,213 @@ def test_tick_revert_verwirft_render_hashes_auch_wenn_ein_spaeteres_urteil_wirft
     assert any(p["art"] == "urteil_fehler" for p in tk.pruefliste_laden(fx.konfig)["offen"])
     assert not any(p["art"] == "hand_edit" for p in tk.pruefliste_laden(fx.konfig)["offen"])
     assert _status(fx.repo) == []
+
+
+# ---------- Rowboat-Fassung: der Editor von Rowboat schreibt eine Notiz beim Speichern um ----------
+
+def _wie_rowboat(text: str) -> str:
+    """Was der Editor von Rowboat aus einer Notiz macht, sobald er sie speichert (ein Klick in den Text reicht):
+    Wiki-Links bekommen `.md`, HTML-Kommentare fallen weg, Tabellen werden neu gesetzt, Leerzeilen zusammengezogen."""
+    aus: list[str] = []
+    for zeile in text.replace("\r\n", "\n").split("\n"):
+        if re.fullmatch(r"\s*<!--.*-->\s*", zeile):
+            continue
+        zeile = re.sub(r"\[\[([^\]|]+?)(\||\]\])", lambda m: f"[[{m.group(1)}.md{m.group(2)}", zeile)
+        if zeile.startswith("|") and zeile.rstrip().endswith("|"):
+            zellen = [z.strip() for z in zeile.strip().strip("|").split("|")]
+            zellen = ["---" if re.fullmatch(r":?-+:?", z) else z for z in zellen]
+            zeile = "| " + " | ".join(zellen) + " |"
+        if zeile == "" and aus and aus[-1] == "":
+            continue
+        aus.append(zeile)
+    return "\n".join(aus)
+
+
+def _umschreiben_wie_rowboat(pfad: Path) -> bytes:
+    alt = _lesen(pfad)
+    neu = _wie_rowboat(alt)
+    assert rb._stabil_hash(neu) != rb._stabil_hash(alt)  # sonst prueft der Test nichts
+    pfad.write_bytes(neu.encode("utf-8"))
+    return pfad.read_bytes()
+
+
+def test_rowboat_fassung_gleicht_nur_rowboats_schreibweise_aus():
+    text = ("---\nerzeugt_von: selbstbild\n---\n# Titel\n\nZurück: [[Doku/Index]]\n\n<!-- graph:begin x -->\n\n"
+            "```mermaid\nflowchart LR\n    a[\"A\"] --> b[\"B\"]\n```\n\n| Datei | Zweck |\n|---|:--|\n| `a.py` | tut x |\n\n"
+            "- [[Doku/Spaces/a|Space a]] – Text\n\n\n<!-- graph:end -->\n")
+    soll = rb._rowboat_hash(text)
+    assert rb._rowboat_hash(_wie_rowboat(text), datei=True) == soll
+    assert rb._rowboat_hash(_wie_rowboat(text).replace("\n", "\r\n"), datei=True) == soll
+    for geaendert in (text.replace("tut x", "tut y"), text.replace("Doku/Index", "Doku/Anders"),
+                      text.replace("--> b", "--> c"), text + "\nNoch ein Satz.\n", text.replace("# Titel", "# Titel 2"),
+                      text.replace("    a[", "a["), text.replace("`a.py`", "`a*py`"), text.replace("- [[", "  - [[")):
+        assert rb._rowboat_hash(_wie_rowboat(geaendert), datei=True) != soll
+    # ein Kommentar in der DATEI ist nie von Rowboat (Rowboat entfernt sie): er zaehlt als Hand-Aenderung
+    assert rb._rowboat_hash(_wie_rowboat(text) + "\n<!-- Notiz von Hand -->\n", datei=True) != soll
+    assert rb._rowboat_hash(text, datei=True) != soll  # die eigenen Markierungen stehen noch da: nicht Rowboats Fassung
+
+
+def test_rowboat_fassung_laesst_code_und_woerter_unberuehrt():
+    code = "# T\n\n```python\ndef f():\n    a_b()\n\n    c()\n```\n\nText mit `messages_x` und `a\\.b`.\n"
+    soll = rb._rowboat_hash(code)
+    assert rb._rowboat_hash(code, datei=True) == soll
+    for geaendert in (code.replace("    c()", "c()"), code.replace("a_b()", "a*b()"), code.replace("messages_x", "messages*x"),
+                      code.replace("a\\.b", "a.b"), code.replace("\n\n    c()", "\n    c()")):
+        assert geaendert != code and rb._rowboat_hash(geaendert, datei=True) != soll
+    # ein woertliches `<!--` im Text verschluckt nichts dahinter
+    lang = "Marke `<!-- x` im Text.\n\nPort 8130\n\n```mermaid\nflowchart LR\n    a --> b\n```\n"
+    assert rb._rowboat_hash(lang.replace("8130", "9999"), datei=True) != rb._rowboat_hash(lang)
+
+
+def test_rowboat_fassung_gleicht_tabellen_und_maskierungen_aus():
+    loop = "| A | B |\n|---|---|\n| x \\| y | eins<br>zwei |\n\nA &amp; B &#42;neu&#42; &lt;c&gt;\n"
+    rowboat = "| A     | B         |\n| ----- | --------- |\n| x | y | eins zwei |\n\nA & B *neu* <c>\n"
+    assert rb._rowboat_hash(rowboat, datei=True) == rb._rowboat_hash(loop)
+    assert rb._rowboat_hash(rowboat.replace("eins", "drei"), datei=True) != rb._rowboat_hash(loop)
+
+
+def _schreiber_mit(tmp_path, text):
+    (tmp_path / "N.md").write_bytes(_wie_rowboat(text).encode("utf-8"))
+    return rb.Schreiber(tmp_path, {"N.md": rb._stabil_hash(text)}, False, (), {"N.md": rb._rowboat_hash(text)})
+
+
+def test_neuer_text_der_sich_nur_im_code_unterscheidet_wird_geschrieben(tmp_path):
+    text = "# T\n\n<!-- m -->\n\n```python\ndef f():\n    c()\n```\n\nSatz mit `messages_x`.\n"
+    s = _schreiber_mit(tmp_path, text)
+    assert s.entscheiden("N.md", text) == "gleich"
+    assert s.entscheiden("N.md", text.replace("    c()", "c()")) == "schreiben"
+    assert s.entscheiden("N.md", text.replace("messages_x", "messages*x")) == "schreiben"
+
+
+def test_kommentar_von_hand_in_rowboat_fassung_bleibt_geschuetzt(tmp_path):
+    text = "# T\n\n<!-- m -->\n\nEin Satz.\n"
+    s = _schreiber_mit(tmp_path, text)
+    assert s.eigen("N.md")
+    (tmp_path / "N.md").write_bytes((_wie_rowboat(text) + "\n<!-- MEINE NOTIZ -->\n").encode("utf-8"))
+    assert not s.eigen("N.md") and s.entscheiden("N.md", text.replace("Ein Satz", "Neuer Satz")) == "hand"
+
+
+def test_kommentar_von_hand_wird_weder_ueberschrieben_noch_geloescht(tmp_path):
+    wissen = tmp_path / "wissen"
+    _schreiben(wissen, graph=_graph(extra_dienst="weg"))
+    k1, weg = wissen / "Doku" / "Ketten" / "K1.md", wissen / "Doku" / "Dienste" / "weg.md"
+    for p in (k1, weg):
+        p.write_bytes(_umschreiben_wie_rowboat(p) + b"\n<!-- MEINE NOTIZ -->\n")
+    hand = k1.read_bytes(), weg.read_bytes()
+    pp: list[Pruefpunkt] = []
+    _schreiben(wissen, graph=_graph(mech="HTTP GET `/api/y`"), lauf="2026-10-28T12:40:00#9", pruefpunkte=pp)
+    assert (k1.read_bytes(), weg.read_bytes()) == hand
+    assert {("notiz_von_hand", "Doku/Ketten/K1.md"), ("notiz_von_hand", "Doku/Dienste/weg.md")} <= {(p.art, p.datei) for p in pp}
+
+
+def test_trockenlauf_laesst_die_begleitdatei_stehen(tmp_path):
+    wissen = tmp_path / "wissen"
+    m = wissen.parent / "notizen-manifest.json"
+    _schreiben(wissen)
+    begleit = rb.rowboat_fassung_pfad(m)
+    vorher = begleit.read_bytes(), m.read_bytes()
+    _schreiben(wissen, graph=_graph(mech="HTTP GET `/api/y`"), lauf="2026-10-28T12:40:00#9", trocken=True)
+    assert (begleit.read_bytes(), m.read_bytes()) == vorher
+
+
+def test_von_rowboat_umgeschriebene_notiz_bleibt_eigen_und_wird_aktualisiert(tmp_path):
+    wissen = tmp_path / "wissen"
+    _schreiben(wissen)
+    k1 = wissen / "Doku" / "Ketten" / "K1.md"
+    _umschreiben_wie_rowboat(k1)
+    pp: list[Pruefpunkt] = []
+    neu = _schreiben(wissen, graph=_graph(mech="HTTP GET `/api/y`"), lauf="2026-10-28T12:40:00#9", pruefpunkte=pp)
+    assert k1 in neu and "/api/y" in _lesen(k1)
+    assert not [p for p in pp if p.art == "notiz_von_hand"]
+
+
+def test_von_rowboat_umgeschriebene_notiz_ohne_neuen_inhalt_bleibt_liegen(tmp_path):
+    wissen = tmp_path / "wissen"
+    _schreiben(wissen)
+    k1 = wissen / "Doku" / "Ketten" / "K1.md"
+    von_rowboat = _umschreiben_wie_rowboat(k1)
+    pp: list[Pruefpunkt] = []
+    assert _schreiben(wissen, lauf="2026-10-28T12:40:00#9", pruefpunkte=pp) == []  # kein Hin und Her mit dem Editor
+    assert k1.read_bytes() == von_rowboat and not pp
+    # ... und bleibt danach eigen: die naechste echte Aenderung kommt an
+    neu = _schreiben(wissen, graph=_graph(mech="HTTP GET `/api/y`"), lauf="2026-10-28T12:50:00#10", pruefpunkte=pp)
+    assert k1 in neu and "/api/y" in _lesen(k1) and not [p for p in pp if p.art == "notiz_von_hand"]
+
+
+def test_handaenderung_in_rowboat_fassung_bleibt_von_hand(tmp_path):
+    wissen = tmp_path / "wissen"
+    _schreiben(wissen)
+    k1 = wissen / "Doku" / "Ketten" / "K1.md"
+    _umschreiben_wie_rowboat(k1)
+    hand = _lesen(k1).replace("/api/x", "/api/von-hand")
+    assert hand != _lesen(k1)
+    k1.write_bytes(hand.encode("utf-8"))
+    pp: list[Pruefpunkt] = []
+    neu = _schreiben(wissen, graph=_graph(mech="HTTP GET `/api/y`"), lauf="2026-10-28T12:40:00#9", pruefpunkte=pp)
+    assert k1 not in neu and _lesen(k1) == hand
+    assert ("notiz_von_hand", "Doku/Ketten/K1.md") in [(p.art, p.datei) for p in pp]
+
+
+def test_entfallene_notiz_in_rowboat_fassung_wird_entfernt(tmp_path):
+    wissen = tmp_path / "wissen"
+    _schreiben(wissen, graph=_graph(extra_dienst="weg"))
+    weg = wissen / "Doku" / "Dienste" / "weg.md"
+    _umschreiben_wie_rowboat(weg)
+    pp: list[Pruefpunkt] = []
+    _schreiben(wissen, graph=_graph(), pruefpunkte=pp)
+    assert not weg.exists() and not [p for p in pp if p.art == "notiz_von_hand"]
+
+
+def test_ohne_begleitdatei_gilt_der_strenge_vergleich_und_sie_fuellt_sich(tmp_path):
+    """Stand nach dem Umstellen: Manifest da, Begleitdatei noch nicht. Der erste Lauf legt sie an; ein alter Loop,
+    der nur das Manifest kennt, liest es unveraendert."""
+    wissen = tmp_path / "wissen"
+    m = wissen.parent / "notizen-manifest.json"
+    _schreiben(wissen)
+    begleit = rb.rowboat_fassung_pfad(m)
+    vorher = json.loads(m.read_text("utf-8"))
+    assert set(vorher) == {"version", "dateien"} and all(len(h) == 64 for h in vorher["dateien"].values())
+    begleit.unlink()
+    assert _schreiben(wissen, lauf="2026-10-28T12:40:00#9") == []
+    assert set(json.loads(begleit.read_text("utf-8"))["dateien"]) == set(vorher["dateien"])
+    assert json.loads(m.read_text("utf-8")) == vorher
+    # kaputte Begleitdatei: strenger Vergleich, nichts wird ueberschrieben, was nicht sicher eigen ist
+    k1 = wissen / "Doku" / "Ketten" / "K1.md"
+    von_rowboat = _umschreiben_wie_rowboat(k1)
+    begleit.write_bytes(b"{kaputt")
+    pp: list[Pruefpunkt] = []
+    _schreiben(wissen, graph=_graph(mech="HTTP GET `/api/y`"), lauf="2026-10-28T12:50:00#10", pruefpunkte=pp)
+    assert k1.read_bytes() == von_rowboat
+    assert ("notiz_von_hand", "Doku/Ketten/K1.md") in [(p.art, p.datei) for p in pp]
+
+
+def test_schreiber_eigen_erkennt_die_rowboat_fassung(tmp_path):
+    wissen = tmp_path / "wissen"
+    m = wissen.parent / "notizen-manifest.json"
+    _schreiben(wissen)
+    k1 = wissen / "Doku" / "Ketten" / "K1.md"
+    _umschreiben_wie_rowboat(k1)
+    assert rb.schreiber_fuer(wissen, "Doku", m).eigen("Ketten/K1.md")
+    k1.write_bytes(_lesen(k1).replace("/api/x", "/api/von-hand").encode("utf-8"))
+    assert not rb.schreiber_fuer(wissen, "Doku", m).eigen("Ketten/K1.md")
+
+
+def test_abbruch_mitten_im_lauf_haelt_begleitdatei_und_manifest_beisammen(tmp_path, monkeypatch):
+    """Das Manifest wird nach jeder geschriebenen Notiz gesichert, die Begleitdatei mit ihm: nach einem Abbruch kennt
+    sie jede Notiz, die das Manifest kennt."""
+    wissen = tmp_path / "wissen"
+    m = wissen.parent / "notizen-manifest.json"
+    _schreiben(wissen)
+    echt = rb._atomar
+
+    def bricht(pfad, daten):
+        if Path(pfad).name == "Index.md":
+            raise RuntimeError("abgebrochen")
+        return echt(pfad, daten)
+
+    monkeypatch.setattr(rb, "_atomar", bricht)
+    with pytest.raises(RuntimeError):
+        _schreiben(wissen, graph=_graph(extra_dienst="neu"), lauf="2026-10-28T12:40:00#9")
+    dateien = json.loads(m.read_text("utf-8"))["dateien"]
+    begleit = json.loads(rb.rowboat_fassung_pfad(m).read_text("utf-8"))["dateien"]
+    assert "Dienste/neu.md" in dateien and set(begleit) == set(dateien)
