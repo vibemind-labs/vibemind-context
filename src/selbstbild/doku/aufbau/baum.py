@@ -23,7 +23,7 @@ from ..konfig import Konfig
 from .beschreiber import (
     ADRESSEN_REGEL,
     DATEN_HINWEIS,
-    KURZ_MAX,
+    KURZ_ZIEL,
     MARKUP_REGEL,
     UMBRUCH,
     antwort_lesen,
@@ -145,7 +145,7 @@ def prompt_stufe(stufe: Stufe, kanten: Sequence[str], alt: Mapping[str, str] | N
         *_abschnitt("Aufrufe zwischen den Bestandteilen", "KANTEN", "\n".join(kanten)),
         *bisher,
         "## Regeln",
-        f"- `kurz`: genau ein Satz auf Deutsch, höchstens {KURZ_MAX} Zeichen, eine Zeile.",
+        f"- `kurz`: genau ein Satz auf Deutsch, höchstens {KURZ_ZIEL} Zeichen, eine Zeile.",
         f"- `text`: ein Absatz auf Deutsch, höchstens {TEXT_MAX_WOERTER} Wörter, einfacher Fließtext ohne Listen,",
         "  Überschriften und Code.",
         "- Sag, was der Teil leistet und wie seine Bestandteile zusammenwirken, für jemanden, der den Code nicht",

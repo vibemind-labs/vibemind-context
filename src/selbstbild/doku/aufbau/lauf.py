@@ -256,7 +256,7 @@ def _merker_kopf(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> dict[st
     einstellungen = json.dumps([
         [[s, konfig.spaces[s].wurzel] for s in e.spaces], sorted(e.zweige), sorted(e.endungen), list(e.ausschluss),
         e.max_zeichen, e.modell, e.karte, sorted(konfig.ausschluss_namen), sorted(konfig.ausschluss_pfade),
-        konfig.rowboat_notizen, speicher.FASSUNG])
+        konfig.rowboat_notizen, speicher.FASSUNG, beschreiber.KURZ_MAX])
     stand = hashlib.sha256()
     for kennung in (*e.spaces, STUFEN):
         daten = _bytes(speicher.stand_pfad(konfig.repo, kennung))
@@ -478,7 +478,7 @@ class _Schritt:
 
     def _laden(self, kennung: str) -> dict[str, Eintrag]:
         self.alt[_stand_rel(kennung)] = _bytes(speicher.stand_pfad(self.konfig.repo, kennung))
-        return speicher.stand_laden(self.konfig.repo, kennung)
+        return _freigegeben(speicher.stand_laden(self.konfig.repo, kennung))
 
     def abgleichen(self) -> None:
         punkte: list[Pruefpunkt] = []
@@ -759,6 +759,15 @@ def _bereiche(stand: Mapping[str, Eintrag], heute: Sequence[Einheit], wurzel: st
     return aus
 
 
+def _freigegeben(stand: dict[str, Eintrag]) -> dict[str, Eintrag]:
+    """Derselbe Stand; was an einer kleineren Laengengrenze als der heutigen gescheitert ist, steht wieder offen und
+    zaehlt von vorn. Alles andere Zurueckgestellte wartet weiter auf einen neuen Fingerabdruck."""
+    for name, x in stand.items():
+        if x.zustand == "zurueckgestellt" and beschreiber.laenge_ueberholt(x.grund):
+            stand[name] = dataclasses.replace(x, zustand="offen", grund=None, fehlversuche=0)
+    return stand
+
+
 def _gescheitert(alt: Eintrag, fingerabdruck: str | None, grund: str) -> Eintrag:
     """Fehlversuch zaehlen; ein neuer Fingerabdruck beginnt von vorn. Der dritte stellt zurueck."""
     versuche = (alt.fehlversuche if alt.fingerabdruck == fingerabdruck else 0) + 1
@@ -873,14 +882,14 @@ def status(konfig: Konfig, e: AufbauEinstellung, *, jetzt: datetime, budget: Any
     dateien: dict[str, dict[str, Eintrag]] = {}
     bereich: dict[str, str] = {}
     for space in dict.fromkeys(e.spaces):
-        stand = dateien[space] = speicher.stand_laden(konfig.repo, space)
+        stand = dateien[space] = _freigegeben(speicher.stand_laden(konfig.repo, space))
         heute: list[Einheit] = []
         if hb is not None:  # nur im Speicher: so saehe der Stand nach dem naechsten Abgleich aus
             heute = list(einheiten(hb.wurzel, space, konfig.spaces[space].wurzel, e,
                                    ausschluss_namen=konfig.ausschluss_namen, ausschluss_pfade=konfig.ausschluss_pfade))
             speicher.abgleichen(stand, heute, baum_leer=not heute)
         bereich.update(_bereiche(stand, heute, konfig.spaces[space].wurzel))
-    stufen_stand = speicher.stand_laden(konfig.repo, STUFEN)
+    stufen_stand = _freigegeben(speicher.stand_laden(konfig.repo, STUFEN))
     stufen = baum.stufen(dateien, bereich, stufen_stand)
     ruhende_stufen = [s.kennung for s in stufen if stoerungen.ruht(s.kennung, s.fingerabdruck)]
     zeilen: list[dict[str, object]] = []

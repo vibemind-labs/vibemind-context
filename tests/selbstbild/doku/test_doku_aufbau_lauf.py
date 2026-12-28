@@ -982,6 +982,59 @@ def test_drei_fehlversuche_stellen_zurueck(welt):
     assert "| a | 3 | 0 | 0 | 0 | 3 | 0 % |" in seiten.laden(welt.konfig)[2]
 
 
+def _zu_lang(mehr: int = 50) -> str:
+    return "x" * (beschreiber.KURZ_MAX + mehr)
+
+
+def test_groessere_grenze_gibt_zurueckgestellte_dateien_frei(welt, monkeypatch, capsys):
+    """Wer an der Längengrenze gescheitert ist, wird unter einer größeren wieder gefragt; alles andere bleibt liegen."""
+    lang, grenze = json.dumps({"kurz": _zu_lang()}), beschreiber.KURZ_MAX
+    welt.modell.regel = lambda p: None if "<<<PFAD" not in p else "kein json" if "<<<PFAD\nsub/rand/" in p else lang
+    for _ in range(3):
+        welt.schritt()
+    assert {e.zustand for e in welt.stand().values()} == {"zurueckgestellt"}
+    assert {e.grund for e in welt.stand().values()} == {f"ungueltig:laenge:{grenze}", "ungueltig:kein_json"}
+    anzahl = len(welt.modell.prompts)
+    assert welt.schritt().aufrufe == 0 and len(welt.modell.prompts) == anzahl
+
+    monkeypatch.setattr(beschreiber, "KURZ_MAX", grenze + 100)
+    assert _befehl(welt, "--status") == 0  # so sähe der Stand nach dem nächsten Abgleich aus
+    assert json.loads(capsys.readouterr().out)["zurueckgestellt"]["dateien"] == 1
+    erg = welt.schritt()
+    assert (erg.beschrieben, erg.zurueckgestellt_dateien, erg.abgelehnt) == (2, 1, {})
+    assert welt.zustaende() == {"kern/dienst.py": "fertig", "kern/klient.py": "fertig", "rand/x.py": "zurueckgestellt"}
+    assert welt.stand()["sub/kern/dienst.py"].kurz == _zu_lang(-50)
+    assert sum("<<<PFAD\nsub/rand/" in p for p in welt.modell.prompts) == 3  # nicht noch einmal gefragt
+
+
+def test_freigegebene_datei_zaehlt_von_vorn(welt, monkeypatch):
+    """Reicht auch die größere Grenze nicht, ist das der erste Fehlversuch unter ihr, nicht der vierte."""
+    grenze = beschreiber.KURZ_MAX
+    welt.modell.regel = lambda p: json.dumps({"kurz": _zu_lang()}) if "<<<PFAD" in p else None
+    for _ in range(3):
+        welt.schritt()
+    assert {e.zustand for e in welt.stand().values()} == {"zurueckgestellt"}
+    monkeypatch.setattr(beschreiber, "KURZ_MAX", grenze + 10)
+    erg = welt.schritt()
+    assert erg.abgelehnt == {f"ungueltig:laenge:{grenze + 10}": 3} and erg.zurueckgestellt_dateien == 0
+    assert {(e.zustand, e.fehlversuche, e.grund) for e in welt.stand().values()} == {
+        ("offen", 1, f"ungueltig:laenge:{grenze + 10}")}
+
+
+def test_groessere_grenze_gibt_zurueckgestellte_stufe_frei(welt, monkeypatch):
+    grenze = beschreiber.KURZ_MAX
+    lang = json.dumps({"kurz": _zu_lang(), "text": "Dieser Teil leistet etwas."})
+    welt.modell.regel = lambda p: lang if "Bereich rand" in p else None
+    for _ in range(3):
+        erg = welt.schritt()
+    assert erg.zurueckgestellt_stufen == 1
+    assert welt.stand("_stufen")["bereich:a/rand"].grund == f"ungueltig:laenge:{grenze}"
+    monkeypatch.setattr(beschreiber, "KURZ_MAX", grenze + 100)
+    assert welt.schritt().zurueckgestellt_stufen == 0
+    e = welt.stand("_stufen")["bereich:a/rand"]
+    assert (e.zustand, e.fehlversuche, e.kurz) == ("fertig", 0, _zu_lang(-50))
+
+
 def test_gescheiterte_stufe_wird_zurueckgestellt(welt):
     """Dreimal gescheitert: erst ein neuer Fingerabdruck fragt wieder."""
     echt = welt.modell.__call__

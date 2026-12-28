@@ -26,11 +26,17 @@ from .einstellung import AufbauEinstellung
 from .speicher import antwort_holen, antwort_merken, schluessel
 
 __all__ = [
-    "ADRESSEN_REGEL", "DATEN_HINWEIS", "KURZ_MAX", "MARKUP_REGEL", "UMBRUCH", "antwort_lesen", "antwort_pruefen",
-    "ausgabe_sauber", "beschreiben", "eingabe", "hat_markup", "hat_verbotene_zeichen", "kurz_pruefen", "prompt_datei",
+    "ADRESSEN_REGEL", "DATEN_HINWEIS", "KURZ_MAX", "KURZ_ZIEL", "MARKUP_REGEL", "UMBRUCH", "antwort_lesen",
+    "antwort_pruefen", "ausgabe_sauber", "beschreiben", "eingabe", "hat_markup", "hat_verbotene_zeichen",
+    "kurz_pruefen", "laenge_ueberholt", "prompt_datei",
 ]
 
-KURZ_MAX = 200
+# Verlangt wird weniger, als angenommen wird: das Modell trifft eine Zeichenzahl nur ungefaehr. Mit einer Grenze fuer
+# beides (200) fiel am ersten Abend mehr als die Haelfte der bezahlten Antworten knapp durch.
+KURZ_ZIEL = 160
+KURZ_MAX = 300
+_KURZ_MAX_FRUEHER = 200  # Grenze, als der Grund noch ohne Zahl geschrieben wurde
+_LAENGE = "ungueltig:laenge"
 KOPF_ZEILEN = 80
 SYMBOL_FOLGEZEILEN = 2
 AUSLASSUNG = "…"
@@ -118,7 +124,7 @@ def prompt_datei(
         judge._block("DATEI", eingabe),
         "",
         "## Regeln",
-        f"- Genau ein Satz auf Deutsch, höchstens {KURZ_MAX} Zeichen, eine Zeile.",
+        f"- Genau ein Satz auf Deutsch, höchstens {KURZ_ZIEL} Zeichen, eine Zeile.",
         "- Sag, was die Datei tut, für jemanden, der den Code nicht kennt; erfinde nichts dazu.",
         "- Nenne andere Dateien nur mit Namen, wenn es ohne sie nicht verständlich ist.",
         *MARKUP_REGEL,
@@ -162,13 +168,25 @@ def hat_markup(text: str) -> bool:
     return any(teil in text for teil in _MARKUP)
 
 
+def laenge_ueberholt(grund: str | None) -> bool:
+    """Ist `grund` eine Ablehnung wegen der Laenge unter einer kleineren Grenze als der heutigen? Dann kann dieselbe
+    Datei heute gelingen. Der Grund traegt die Grenze, unter der er entstand; ohne Zahl war sie 200."""
+    if grund == _LAENGE:
+        return _KURZ_MAX_FRUEHER < KURZ_MAX
+    if grund is None or not grund.startswith(f"{_LAENGE}:"):
+        return False
+    zahl = grund[len(_LAENGE) + 1:]
+    return zahl.isascii() and zahl.isdecimal() and int(zahl) < KURZ_MAX
+
+
 def kurz_pruefen(roh: str) -> tuple[str | None, str | None]:
-    """Ein Wert des Feldes `kurz`: `(kurz, None)` oder `(None, "ungueltig:leer|laenge|zeilen|zeichen|markup")`."""
+    """Ein Wert des Feldes `kurz`: `(kurz, None)` oder `(None, grund)` mit
+    `ungueltig:leer|laenge:<Grenze>|zeilen|zeichen|markup`."""
     kurz = roh.strip()
     if not kurz:
         return None, "ungueltig:leer"
     if len(kurz) > KURZ_MAX:
-        return None, "ungueltig:laenge"
+        return None, f"{_LAENGE}:{KURZ_MAX}"
     if UMBRUCH.search(kurz):
         return None, "ungueltig:zeilen"
     if hat_verbotene_zeichen(kurz):
@@ -179,7 +197,7 @@ def kurz_pruefen(roh: str) -> tuple[str | None, str | None]:
 
 
 def antwort_pruefen(roh: str) -> tuple[str | None, str | None]:
-    """`(kurz, None)` oder `(None, "ungueltig:kein_json|form|leer|laenge|zeilen|zeichen|markup")`."""
+    """`(kurz, None)` oder `(None, "ungueltig:kein_json|form|leer|laenge:<Grenze>|zeilen|zeichen|markup")`."""
     daten, grund = antwort_lesen(roh, {"kurz"})
     return (None, grund) if daten is None else kurz_pruefen(daten["kurz"])
 
