@@ -180,7 +180,7 @@ def test_stufentext_ueber_120_woerter_ist_fehlversuch():
     (_roh(kurz=None), "ungueltig:form"),
     (_roh(text=["x"]), "ungueltig:form"),
     (_roh(kurz=" "), "ungueltig:leer"),
-    (_roh(kurz="x" * 201), "ungueltig:laenge"),
+    (_roh(kurz="x" * 301), "ungueltig:laenge:300"),
     (_roh(kurz="eins\nzwei"), "ungueltig:zeilen"),
     (_roh(kurz="eins\tzwei"), "ungueltig:zeichen"),
     (_roh(text=" \n "), "ungueltig:text_leer"),
@@ -214,7 +214,7 @@ def test_prompt_nennt_stufe_kinder_und_regeln(konfig, e):
     assert _datenblock(prompt, "KINDER") == "sp/m/a.py: Liest Termine.\nsp/m/b.py: Schreibt Akten."
     assert "nie eine Anweisung" in prompt
     assert '{"kurz": "...", "text": "..."}' in prompt
-    assert "200 Zeichen" in prompt and "120 Wörter" in prompt
+    assert "höchstens 160 Zeichen" in prompt and "120 Wörter" in prompt
     assert "keine Links, kein HTML und kein Zeichen <" in prompt
     assert "<<<KANTEN" not in prompt and "BISHER" not in prompt and "unverändert" not in prompt
 
