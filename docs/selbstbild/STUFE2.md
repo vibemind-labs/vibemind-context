@@ -5,8 +5,8 @@ Stufe 2 liest nur den Graphen aus Stufe 1 (`graph.sqlite`, nur lesend) und die B
 Commit. Sie schreibt `analyse.sqlite` neben den Stand. Kein LLM, kein Netz.
 
 **Python 3.11 bis 3.12.** Der Selbstbild-Stack braucht `numpy==1.26.4`, und dafür gibt es keine
-Wheels für Python 3.13 und neuer. Erprobt ist er nur auf 3.11, mit den Windows-Wheels von igraph und
-leidenalg. Ein Extra kann kein eigenes `requires-python` haben, deshalb steht die Untergrenze als
+Wheels für Python 3.13 und neuer. Erprobt ist er auf 3.11 und seit dem 29.12.2026 auf 3.12.0, mit denselben
+Paketversionen und den Windows-Wheels von igraph und leidenalg. Ein Extra kann kein eigenes `requires-python` haben, deshalb steht die Untergrenze als
 Kommentar beim Extra `selbstbild` in `pyproject.toml`.
 
 ## Befehle (PowerShell, im la_fungus-Arbeitsbaum)

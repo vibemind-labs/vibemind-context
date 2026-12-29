@@ -8,7 +8,7 @@ Loops, wenn sie einspringt.
 
 Die Karte liegt nur lokal: `aufbau-karte-<hash>.json` im lokalen Ordner des Loops. Der Hash deckt die Space-Liste, den
 Commit und den eingestellten Zweig jedes Repos, in dem einer dieser Spaces liegt oder das in einem dieser Spaces liegt,
-den Inhalt des Basis-Graphs und `KARTEN_FASSUNG`; andere Commits im aeusseren Repo (auch die des Loops) bauen nicht neu.
+den Inhalt des Basis-Graphs, die Python-Version und `KARTEN_FASSUNG`; andere Commits im aeusseren Repo (auch die des Loops) bauen nicht neu.
 Es bleibt nur die zuletzt gebaute. Aufrufer halten die Sperre des Loops.
 """
 
@@ -40,6 +40,7 @@ __all__ = ["Bau", "karte", "neu_bauen", "speicher_spitze_mb"]
 
 DATEI = "aufbau-karte-"
 KARTEN_FASSUNG = "3"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren oder der Schluessel aendert
+PYTHON = f"{sys.version_info[0]}.{sys.version_info[1]}"  # neuere Schreibweisen liest erst ein neueres `ast`
 KEINE_KARTE = "keine Karte verfügbar"
 MAX_GRUND = 200
 
@@ -80,7 +81,7 @@ def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
     repos = _repos_von(hb, spaces)
     basis = hb.wurzel / GRAPH_JSON
     schluessel = json.dumps({
-        "fassung": KARTEN_FASSUNG, "spaces": spaces,
+        "fassung": KARTEN_FASSUNG, "python": PYTHON, "spaces": spaces,
         "commits": {r: hb.commits[r] for r in repos},
         "zweige": {r: z for r, z in hb.zweige if r in repos},
         "basis": hashlib.sha256(basis.read_bytes()).hexdigest() if basis.is_file() else "fehlt",
