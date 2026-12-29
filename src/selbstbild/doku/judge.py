@@ -42,6 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import anmeldung
 from . import aussagen as au
 from . import ketten_seed as ks
 from .anker import Beleg
@@ -303,7 +304,8 @@ def abo_aufruf(prompt: str, konfig: Konfig, agent: str, *, laufzeit: Callable[..
 
     `annehmen(text)`: Pruefung der Antwort; None = angenommen, sonst der Grund (wird zurueckgegeben, gebucht als
     `fehler`); wirft `annehmen`, gilt `ungueltig:<Typ>` (Fix-Runde 1: nach `pruefen` wirft der Aufruf nie). Rueckgabe `(text, "ok")` oder `(None, grund)` mit `budget:<grund> | timeout | exit:<n> | ungueltig |
-    nicht_gefunden | oserror:<Typ>` oder dem Grund von `annehmen`.
+    nicht_gefunden | oserror:<Typ>` oder dem Grund von `annehmen`. Fehlt die Anmeldung der CLI, heisst der Grund
+    `exit:<n>:anmeldung` und wird gemerkt (`anmeldung`).
 
     `modell`: Modell dieses Aufrufs; None = `konfig.judge_modell`."""
     if budget is None:
@@ -336,6 +338,9 @@ def abo_aufruf(prompt: str, konfig: Konfig, agent: str, *, laufzeit: Callable[..
         return None, f"oserror:{type(e).__name__}"
     if fertig.returncode != 0:
         _buchen(budget, agent, "fehler", start, jetzt)
+        if anmeldung.fehlt(fertig.stdout, fertig.stderr):
+            anmeldung.merken(konfig, jetzt)
+            return None, f"exit:{fertig.returncode}{anmeldung.ANHANG}"
         return None, f"exit:{fertig.returncode}"
     text: str | None = None
     try:
@@ -344,6 +349,8 @@ def abo_aufruf(prompt: str, konfig: Konfig, agent: str, *, laufzeit: Callable[..
             text = aussen["result"]
     except (ValueError, RecursionError):  # RecursionError: zu tief verschachteltes JSON
         text = None
+    if text is not None:
+        anmeldung.vergessen(konfig)
     grund: str | None = "ungueltig" if text is None else None
     if text is not None and annehmen is not None:
         try:
