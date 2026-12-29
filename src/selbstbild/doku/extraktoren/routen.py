@@ -296,3 +296,78 @@ def routen_extrahieren_mit_zaehlung(
 
 def routen_extrahieren(space: SpaceKonfig, konfig: Konfig, manifest: "Manifest") -> list[Route]:
     return routen_extrahieren_mit_zaehlung(space, konfig, manifest)[0]
+
+
+# ---------- Routenlisten ----------
+
+_LISTEN = {"Route": "GET", "WebSocketRoute": "WS", "Mount": ""}  # Klasse -> Methode ohne Angabe
+
+
+def _listen_klasse(knoten: ast.expr, importe: dict[str, str]) -> str | None:
+    """`Route`, `WebSocketRoute` oder `Mount`, wenn der Name aus einem Modul `….routing` stammt; sonst None."""
+    if isinstance(knoten, ast.Name):
+        return importe.get(knoten.id)
+    if isinstance(knoten, ast.Attribute) and isinstance(knoten.value, ast.Name) and knoten.attr in _LISTEN:
+        return knoten.attr if importe.get(knoten.value.id) == "routing" else None
+    return None
+
+
+def _text(knoten: ast.expr | None, konstanten: dict[str, str]) -> str | None:
+    """Zeichenkette aus Literalen, `+`, f-String und Konstanten der Datei; None, wenn ein Teil unbekannt ist."""
+    if isinstance(knoten, ast.Name):
+        return konstanten.get(knoten.id)
+    if isinstance(knoten, ast.BinOp) and isinstance(knoten.op, ast.Add):
+        teile = [_text(knoten.left, konstanten), _text(knoten.right, konstanten)]
+    elif isinstance(knoten, ast.JoinedStr):
+        teile = [_text(t.value if isinstance(t, ast.FormattedValue) else t, konstanten) for t in knoten.values]
+    else:
+        return _literal(knoten)
+    return "".join(t for t in teile if t is not None) if None not in teile else None
+
+
+def _listen_einer_datei(baum: ast.Module) -> list[tuple[int, str, str]]:
+    """(Zeile, Methode, Pfad); was unter einem `Mount` mit unbekanntem Pfad steht, fehlt."""
+    importe: dict[str, str] = {}
+    for k in ast.walk(baum):
+        if isinstance(k, ast.ImportFrom) and not k.level:
+            for n in k.names:
+                if (k.module or "").endswith(".routing") and n.name in _LISTEN:
+                    importe[n.asname or n.name] = n.name
+                elif n.name == "routing":
+                    importe[n.asname or n.name] = "routing"
+    if not importe:
+        return []
+    konstanten: dict[str, str] = {}
+    for k in baum.body:
+        if isinstance(k, ast.Assign) and (wert := _text(k.value, konstanten)) is not None:
+            konstanten.update({z.id: wert for z in k.targets if isinstance(z, ast.Name)})
+    aus: list[tuple[int, str, str]] = []
+    offen: list[tuple[ast.AST, str]] = [(baum, "")]
+    while offen:
+        k, praefix = offen.pop()
+        klasse = _listen_klasse(k.func, importe) if isinstance(k, ast.Call) else None
+        if isinstance(k, ast.Call) and klasse in _LISTEN:
+            pfad = _text(k.args[0] if k.args else _kw(k, "path"), konstanten)
+            if pfad is None:
+                continue
+            if klasse == "Mount":
+                praefix += pfad.rstrip("/")
+            else:
+                methoden = _methoden("route", k) if klasse == "Route" else [_LISTEN[klasse]]
+                aus += [(k.lineno, m, normalisieren(praefix + pfad)) for m in methoden]
+        offen += [(kind, praefix) for kind in ast.iter_child_nodes(k)]
+    return aus
+
+
+def listen_routen(space: SpaceKonfig, konfig: Konfig) -> list[Route]:
+    """Routen aus Listen wie `Route("/x", f, methods=["POST"])` (Starlette, FastAPI), auch in Testdateien. Nicht in
+    `routen_extrahieren`: KETTEN.md und der Judge rechnen mit dessen Ausgabe."""
+    wurzel = konfig.repo / space.wurzel
+    aus: list[Route] = []
+    for pfad in korpus.dateien(wurzel, konfig, (".py",)):
+        baum = korpus.ast_lesen(pfad)
+        if baum is not None:
+            datei = _repo_relativ(pfad, konfig.repo)
+            aus += [Route(datei, zeile, methode, p, p in GENERISCHE_PFADE, None)
+                    for zeile, methode, p in _listen_einer_datei(baum)]
+    return sorted(set(aus), key=lambda r: (r.datei, r.zeile, r.methode, r.pfad))

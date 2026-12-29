@@ -156,3 +156,42 @@ def test_import_as_modul_und_absoluter_import(aufbau):
     ))
     assert _paare(routen.routen_extrahieren(space, konfig, manifest)) == {
         ("GET", "/U/u"), ("GET", "/V/v")}
+
+
+# ---------- Routenlisten (nur fuer die Karte des Aufbau-Schritts) ----------
+
+def _listen(aufbau, text: str) -> set[tuple[str, str]]:
+    wurzel, konfig, space, _ = aufbau
+    _schreibe(wurzel / "sp" / "ui.py", text)
+    return _paare(routen.listen_routen(space, konfig))
+
+
+def test_routenlisten_mit_methoden_konstanten_und_mount(aufbau):
+    text = '''from starlette.routing import Mount, Route, WebSocketRoute
+PFAD = "/reels"
+UNKLAR = holen()
+r = [
+    Route("/freigaben/verlauf/{art}", f),
+    Route(PFAD, f, methods=["GET", "POST"]),
+    Route(f"{PFAD}/novnc/{{pfad:path}}", f),
+    Route(PFAD + "/{aid}/archiv", f, methods=["POST"]),
+    WebSocketRoute(path="/ws", endpoint=f),
+    Mount("/api", routes=[Route("/x", f)]),
+    Route(UNKLAR, f), Route(f"{UNKLAR}/y", f), Mount(UNKLAR, routes=[Route("/z", f)]),
+]
+'''
+    assert _listen(aufbau, text) == {
+        ("GET", "/freigaben/verlauf/{}"), ("GET", "/reels"), ("POST", "/reels"), ("GET", "/reels/novnc/{}"),
+        ("POST", "/reels/{}/archiv"), ("WS", "/ws"), ("GET", "/api/x")}
+
+
+def test_route_ohne_import_aus_routing_ist_keine_route(aufbau):
+    assert _listen(aufbau, "class Route: ...\nr = [Route('/x', 1)]\n") == set()
+    assert _listen(aufbau, "from starlette import routing\nr = [routing.Route('/x', f)]\n") == {("GET", "/x")}
+
+
+def test_routenlisten_aendern_den_extraktor_des_loops_nicht(aufbau):
+    """Der Hauptlauf (KETTEN.md, Judge) sieht weiter nur Dekoratoren."""
+    wurzel, konfig, space, manifest = aufbau
+    _listen(aufbau, "from starlette.routing import Route\nr = [Route('/x', f)]\n")
+    assert routen.routen_extrahieren(space, konfig, manifest) == []

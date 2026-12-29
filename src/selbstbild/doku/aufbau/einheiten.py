@@ -14,6 +14,7 @@ import fnmatch
 import hashlib
 import os
 import stat
+from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -24,7 +25,7 @@ from ..korpus import _pfad_ausgeschlossen, ist_testdatei
 from ..schluessel import schluessel_muster
 from .einstellung import AufbauEinstellung
 
-__all__ = ["Einheit", "bereich_von", "einheiten"]
+__all__ = ["Einheit", "bereich_von", "einheiten", "nicht_erfasst"]
 
 WURZEL_BEREICH = "(Wurzel)"
 MAX_BYTES = 1024 * 1024  # ab dieser Groesse `zu_gross`
@@ -63,10 +64,7 @@ def _ist_verknuepfung(pfad: str) -> bool:
         getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
 
 
-def _code_dateien(
-    wurzel: Path, endungen: frozenset[str], ausschluss_namen: Collection[str], ausschluss_pfade: Collection[str]
-) -> list[Path]:
-    enden = tuple(x.lower() for x in endungen)
+def _dateien(wurzel: Path, ausschluss_namen: Collection[str], ausschluss_pfade: Collection[str]) -> list[Path]:
     ordnernamen = AUSSCHLUSS_ORDNER.union(ausschluss_namen)
     suffixe = [tuple(p.split("/")) for p in ausschluss_pfade]
     ergebnis: list[Path] = []
@@ -80,10 +78,13 @@ def _code_dateien(
             and not _ist_verknuepfung(os.path.join(ordner, u))
         ]
         ergebnis.extend(
-            Path(ordner, n) for n in namen
-            if n.lower().endswith(enden) and not _ist_verknuepfung(os.path.join(ordner, n))
+            Path(ordner, n) for n in namen if not _ist_verknuepfung(os.path.join(ordner, n))
         )
     return ergebnis
+
+
+def _ist_code(name: str, e: AufbauEinstellung) -> bool:
+    return name.lower().endswith(tuple(x.lower() for x in e.endungen))
 
 
 def _grund_aus_pfad(innen: PurePosixPath) -> str | None:
@@ -157,8 +158,24 @@ def einheiten(
     (Ordnername bzw. Pfad-Suffix in ganzen Segmenten), zusaetzlich zu `AUSSCHLUSS_ORDNER`.
     """
     ergebnis: list[Einheit] = []
-    for pfad in _code_dateien(baum / wurzel_rel, e.endungen, ausschluss_namen, ausschluss_pfade):
+    for pfad in _dateien(baum / wurzel_rel, ausschluss_namen, ausschluss_pfade):
+        if not _ist_code(pfad.name, e):
+            continue
         rel = pfad.relative_to(baum).as_posix()
         ausnahme, fingerabdruck = _einordnen(pfad, _unter_wurzel(rel, wurzel_rel), e.ausschluss)
         ergebnis.append(Einheit(rel, space, bereich_von(rel, wurzel_rel), fingerabdruck, ausnahme))
     return sorted(ergebnis, key=lambda einheit: einheit.rel)
+
+
+def nicht_erfasst(
+    baum: Path, wurzel_rel: str, e: AufbauEinstellung, *,
+    ausschluss_namen: Collection[str] = (), ausschluss_pfade: Collection[str] = (),
+) -> dict[str, dict[str, int]]:
+    """Bereich -> Endung (`.md`; leer ohne Endung) -> Zahl der Dateien, die keine Code-Endung haben und deshalb keine
+    Einheit werden. Versteckte Dateien (`.gitkeep`) zaehlen nicht."""
+    zahl: dict[str, Counter[str]] = {}
+    for pfad in _dateien(baum / wurzel_rel, ausschluss_namen, ausschluss_pfade):
+        if not _ist_code(pfad.name, e) and not pfad.name.startswith("."):
+            bereich = bereich_von(pfad.relative_to(baum).as_posix(), wurzel_rel)
+            zahl.setdefault(bereich, Counter())[pfad.suffix.lower()] += 1
+    return {bereich: dict(z) for bereich, z in zahl.items()}

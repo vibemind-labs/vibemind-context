@@ -44,6 +44,7 @@ __all__ = [
     "index_link", "laden", "offen_fuer_rowboat", "zeiger_pfad", "zustand_zeilen",
 ]
 
+SEITEN_FASSUNG = "2"  # von Hand erhoehen, wenn dieselben Eingaben andere Seiten ergeben
 AUFBAU = "Aufbau"  # Unterordner unter `konfig.rowboat_notizen`
 SYSTEM = "VibeMind"
 SYSTEM_REL = f"{AUFBAU}/{SYSTEM}.md"
@@ -55,6 +56,7 @@ AUSSEN = "(äußeres Repo)"
 FOLGT = "Beschreibung folgt."
 ALLE_AUSGENOMMEN = "Alle Dateien sind ausgenommen."
 OHNE_VERBINDUNGEN = "Verbindungen zwischen den Spaces sind in der Karte noch nicht zugeordnet."
+OHNE_AUFRUFE = "Kein Diagramm: Hier sind keine Aufrufe belegt. Erfasst werden nur Aufrufe in Python."
 TABELLEN_KOPF = ("| Datei | Was sie tut | Routen | MCP-Werkzeuge |", "|---|---|---|---|")
 ZUSTAND_KOPF = ("| Space | gesamt | fertig | offen | ausgenommen | zurückgestellt | Abdeckung |",
                 "|---|---|---|---|---|---|---|")
@@ -125,6 +127,15 @@ def _gruende_zeilen(eintraege: Collection[Eintrag]) -> list[str]:
     return zeilen
 
 
+def _nicht_erfasst_zeilen(je_endung: Mapping[str, int]) -> list[str]:
+    """Haeufigste Endung zuerst. Steht gleich unter dem Text, damit ihn niemand fuer den ganzen Ordner haelt."""
+    if not je_endung:
+        return []
+    einzeln = ", ".join(f"{_maskiert(x) or 'ohne Endung'}: {n}"
+                        for x, n in sorted(je_endung.items(), key=lambda p: (-p[1], p[0])))
+    return [f"Nicht erfasst, weil kein Code: {sum(je_endung.values())} ({einzeln})", ""]
+
+
 def _abweichung_text(zahl: int | None) -> str:
     return "unbekannt" if zahl is None else f"ja, {zahl} Commits" if zahl else "nein"
 
@@ -161,7 +172,9 @@ def _teile(rel: str, wurzel: str | None, bereich: str) -> list[str]:
 
 class _Bauer:
     def __init__(self, texte: Mapping[str, Mapping[str, str]], graph: Graph, stand_hinweis: str,
-                 wurzeln: Mapping[str, str], ordner: str) -> None:
+                 wurzeln: Mapping[str, str], ordner: str,
+                 nicht_erfasst: Mapping[str, Mapping[str, Mapping[str, int]]]) -> None:
+        self.nicht_erfasst = nicht_erfasst
         self.texte, self.graph, self.wurzeln = texte, graph, wurzeln
         self.stand, self.ordner = _maskiert(stand_hinweis), ordner.strip("/")
         self.notizen: list[Notiz] = []
@@ -181,6 +194,12 @@ class _Bauer:
         return namen
 
     # ----- Bausteine -----
+
+    def unlesbar_zeilen(self, dateien: Collection[str], wurzel: str | None) -> list[str]:
+        namen = sorted(rel.removeprefix(f"{wurzel}/") if wurzel else rel for rel in dateien
+                       if (k := self.graph.knoten.get(f"modul:{rel}")) is not None and "unlesbar" in k.attribute)
+        return ["", f"Nicht lesbar für die Karte, Aufrufe und Routen fehlen: {', '.join(map(_dateizelle, namen))}"
+                ] if namen else []
 
     def link(self, pfad: str) -> str:
         return f"[[{self.ordner}/{pfad}]]"
@@ -204,9 +223,12 @@ class _Bauer:
         self.notizen.append(Notiz(f"{pfad}.md", kopf + inhalt))
 
     @staticmethod
-    def diagramm(block: str) -> str:
-        """Ein Dateiname in einer Beschriftung darf keinen Kommentar oeffnen (`#lt;` ist die Mermaid-Schreibweise)."""
-        return block.replace("<!--", "#lt;!--")
+    def diagramm(block: str, sonst: str | None = OHNE_AUFRUFE) -> list[str]:
+        """Zeilen des Diagramms; ohne Pfeil sagt es nichts, dann steht dort nur der Satz `sonst`. Ein Dateiname in einer
+        Beschriftung darf keinen Kommentar oeffnen (`#lt;` ist die Mermaid-Schreibweise)."""
+        if diagramm.hat_kanten(block):
+            return [block.replace("<!--", "#lt;!--")]
+        return [sonst] if sonst else []
 
     def zelle_namen(self, art: str, rel: str) -> str:
         namen = sorted(self.namen_je_datei.get((art, rel), ()))
@@ -229,7 +251,8 @@ class _Bauer:
         wurzel = self.wurzeln.get(space)
         zeilen = {rel: e for rel, e in dateien.items() if e.zustand != "ausgenommen"}
         titel = f"Bereich {_maskiert(name)} im Space {_maskiert(space)}"
-        block = [self.diagramm(diagramm.bereich(self.graph, list(zeilen)))]
+        block = [*_nicht_erfasst_zeilen(self.nicht_erfasst.get(space, {}).get(name, {})),
+                 *self.diagramm(diagramm.bereich(self.graph, list(zeilen)), OHNE_AUFRUFE if zeilen else None)]
         if len(zeilen) >= TEILUNG_AB:
             block += ["", "## Unterordner", ""]
             gruppen: dict[str, dict[str, Eintrag]] = {}
@@ -244,18 +267,19 @@ class _Bauer:
                 unterpfad = f"{pfad}/{namen[gruppe]}"
                 block.append(f"- {self.link(unterpfad)} – {_maskiert(gruppe)}: {len(teil)} Dateien")
                 self.seite(unterpfad, f"{titel}, Unterordner {_maskiert(gruppe)}", pfad, None, [
-                    self.diagramm(diagramm.bereich(self.graph, list(teil))), *self.tabelle(teil, wurzel),
-                    *_gruende_zeilen(gruppen[gruppe].values())])
+                    *self.diagramm(diagramm.bereich(self.graph, list(teil))), *self.tabelle(teil, wurzel),
+                    *_gruende_zeilen(gruppen[gruppe].values()), *self.unlesbar_zeilen(teil, wurzel)])
         elif zeilen:
             block += self.tabelle(zeilen, wurzel)
         block += _gruende_zeilen(dateien.values())
+        block += self.unlesbar_zeilen(zeilen, wurzel)
         self.seite(pfad, titel, zurueck, self.absatz(f"bereich:{space}/{name}", dateien.values()), block)
 
     def space(self, space: str, pfad: str, bereiche: Mapping[str, Mapping[str, Eintrag]],
               alle: Collection[Eintrag]) -> None:
         bereich_von_datei = {rel: name for name, dateien in bereiche.items() for rel, e in dateien.items()
                              if e.zustand != "ausgenommen"}
-        block = [self.diagramm(diagramm.space(self.graph, space, bereich_von_datei)), "", "## Bereiche", ""]
+        block = [*self.diagramm(diagramm.space(self.graph, space, bereich_von_datei)), "", "## Bereiche", ""]
         namen = _seitennamen(bereiche)
         for name in sorted(bereiche):
             unterpfad = f"{pfad}/{namen[name]}"
@@ -264,13 +288,15 @@ class _Bauer:
             self.bereich(space, name, unterpfad, pfad, bereiche[name])
         if not bereiche:
             block.append("Keine Bereiche.")
+        ohne_code = {b: sum(z.values()) for b, z in self.nicht_erfasst.get(space, {}).items() if b not in bereiche}
+        if ohne_code:
+            einzeln = ", ".join(f"{_maskiert(b)} ({n} Dateien)" for b, n in sorted(ohne_code.items()))
+            block += ["", f"Ordner ohne Code, deshalb ohne Seite: {einzeln}"]
         self.seite(pfad, f"Space {_maskiert(space)}", f"{AUFBAU}/{SYSTEM}", self.absatz(f"space:{space}", alle), block)
 
     def system(self, dateien: Mapping[str, Mapping[str, Eintrag]], bereich: Mapping[str, str]) -> None:
-        bild = diagramm.system(self.graph, list(dateien))
-        block = [self.diagramm(bild)]
-        if len(dateien) > 1 and not diagramm.hat_kanten(bild):
-            block += ["", OHNE_VERBINDUNGEN]
+        block = self.diagramm(diagramm.system(self.graph, list(dateien)),
+                              OHNE_VERBINDUNGEN if len(dateien) > 1 else None)
         block += ["", "## Spaces", ""]
         namen = _seitennamen(dateien, belegt=(SYSTEM,))
         for space in sorted(dateien):
@@ -302,13 +328,14 @@ class _Bauer:
 
 def bauen(dateien: Mapping[str, Mapping[str, Eintrag]], bereich: Mapping[str, str],
           texte: Mapping[str, Mapping[str, str]], graph: Graph, *, stand_hinweis: str,
-          wurzeln: Mapping[str, str] = {}, ordner: str = "Doku") -> list[Notiz]:
+          wurzeln: Mapping[str, str] = {}, ordner: str = "Doku",
+          nicht_erfasst: Mapping[str, Mapping[str, Mapping[str, int]]] = {}) -> list[Notiz]:
     """Alle Aufbau-Seiten, sortiert nach `rel` (relativ zum Notizordner), fertig fuer `notizen_schreiben(zusatz=...)`.
 
     `dateien`: Space -> `rel` -> Eintrag; `bereich`: `rel` -> Bereich; `texte`: Kennung der Stufe -> `{"kurz", "text"}`;
     `wurzeln`: Space -> Wurzelpfad, damit Dateinamen relativ dazu stehen; `ordner`: der Notizordner in den Links
-    (`konfig.rowboat_notizen`)."""
-    bauer = _Bauer(texte, graph, stand_hinweis, wurzeln, ordner)
+    (`konfig.rowboat_notizen`); `nicht_erfasst`: Space -> Bereich -> Endung -> Zahl (`einheiten.nicht_erfasst`)."""
+    bauer = _Bauer(texte, graph, stand_hinweis, wurzeln, ordner, nicht_erfasst)
     bauer.system(dateien, bereich)
     return sorted(bauer.notizen, key=lambda n: n.rel)
 

@@ -62,7 +62,7 @@ from ..schreibvorgang import kopf_pruefen
 from ..stand import _atomar, lokaler_ordner, repo_schluessel, stand_laden
 from ..typen import Pruefpunkt
 from . import baum, beschreiber, diagramm, hauptbaum, karte, seiten, speicher
-from .einheiten import Einheit, bereich_von, einheiten
+from .einheiten import Einheit, bereich_von, einheiten, nicht_erfasst
 from .einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
 from .hauptbaum import Hauptbaum
 from .speicher import Eintrag
@@ -256,7 +256,7 @@ def _merker_kopf(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> dict[st
     einstellungen = json.dumps([
         [[s, konfig.spaces[s].wurzel] for s in e.spaces], sorted(e.zweige), sorted(e.endungen), list(e.ausschluss),
         e.max_zeichen, e.modell, e.karte, sorted(konfig.ausschluss_namen), sorted(konfig.ausschluss_pfade),
-        konfig.rowboat_notizen, speicher.FASSUNG, beschreiber.KURZ_MAX])
+        konfig.rowboat_notizen, speicher.FASSUNG, beschreiber.KURZ_MAX, karte.KARTEN_FASSUNG, seiten.SEITEN_FASSUNG])
     stand = hashlib.sha256()
     for kennung in (*e.spaces, STUFEN):
         daten = _bytes(speicher.stand_pfad(konfig.repo, kennung))
@@ -667,7 +667,10 @@ class _Schritt:
             return
         notizen = seiten.bauen(
             self.dateien, self.bereich, texte, graph, stand_hinweis=seiten_hinweis(karten_hinweis),
-            wurzeln={s: self.hb.konfig.spaces[s].wurzel for s in self.e.spaces}, ordner=self.konfig.rowboat_notizen)
+            wurzeln={s: self.hb.konfig.spaces[s].wurzel for s in self.e.spaces}, ordner=self.konfig.rowboat_notizen,
+            nicht_erfasst={s: nicht_erfasst(
+                self.hb.wurzel, self.hb.konfig.spaces[s].wurzel, self.e, ausschluss_namen=self.konfig.ausschluss_namen,
+                ausschluss_pfade=self.konfig.ausschluss_pfade) for s in self.e.spaces})
         hinweise = _repo_hinweise(self.e, self.hb)
         zusatz = ", unvollständig" if karten_hinweis.endswith(", unvollständig") else ""
         zustand = seiten.zustand_zeilen(self.dateien, {r: _abweichung(self.konfig, self.e, r) for r in hinweise},
