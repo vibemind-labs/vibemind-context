@@ -166,11 +166,12 @@ def _nrs(nrs: Sequence[str]) -> str:
 def seite_zustand(graph: Graph, analyse_zusammenfassung: Mapping[str, Any] | None,
                   pruefliste: Mapping[str, Sequence[Mapping[str, object]]] | Sequence[Mapping[str, object]],
                   *, ordner: str = "Doku", index_name: str = INDEX_NAME,
-                  pruefliste_name: str = PRUEFLISTE_NAME, aufbau: Sequence[str] = ()) -> str:
+                  pruefliste_name: str = PRUEFLISTE_NAME, aufbau: Sequence[str] = (),
+                  hinweise: Sequence[str] = ()) -> str:
     """Markdown der Seite `Zustand`. `pruefliste`: das Ergebnis von `pruefliste_laden` (Schluessel `offen`) oder
     direkt die Liste offener Punkte. `analyse_zusammenfassung`: siehe `analyse_zusammenfassung_lesen`; None laesst
     den Analyse-Abschnitt weg. `aufbau`: Zeilen des Abschnitts „Aufbau-Abdeckung“ (`aufbau.seiten.zustand_zeilen`);
-    ohne Zeilen fehlt der Abschnitt."""
+    ohne Zeilen fehlt der Abschnitt. `hinweise`: Zeilen ganz oben, was gerade einen Menschen braucht."""
     offen = pruefliste.get("offen", []) if isinstance(pruefliste, Mapping) else pruefliste
     befund, zahlen = _ketten_befund(graph)
     arten = Counter(str(p.get("art") or "unbekannt") for p in offen)
@@ -178,6 +179,7 @@ def seite_zustand(graph: Graph, analyse_zusammenfassung: Mapping[str, Any] | Non
     notizen = rowboat._Notizen(graph, ordner)  # dieselben Notiznamen wie die Ketten-Notizen selbst
 
     z: list[str] = [f"# {ZUSTAND_TITEL}", "", f"Zurück: [[{ordner}/{index_name}]]", "",
+                    *(x for zeile in hinweise for x in (zeile, "")),
                     "Erzeugt aus dem Datenfluss-Graph, der Prüfliste und (falls vorhanden) der Analyse. "
                     "Von Hand ändern lohnt nicht: Die Seite wird aus diesen Quellen neu geschrieben, außer du hast "
                     "sie geändert; dann lässt der Loop sie stehen.", "",
@@ -269,13 +271,14 @@ class Seite:
 
 def seiten(graph: Graph, wurzel: Path, pruefliste: Mapping[str, Sequence[Mapping[str, object]]],
            stand_unter: Path | None = None, *, ordner: str = "Doku", fehler: list[Pruefpunkt] | None = None,
-           ausgefallen: list[str] | None = None, aufbau: Sequence[str] = ()) -> list[Seite]:
+           ausgefallen: list[str] | None = None, aufbau: Sequence[str] = (),
+           hinweise: Sequence[str] = ()) -> list[Seite]:
     """Beide Seiten fuer `notizen_schreiben(zusatz=...)`; jede in ihrem eigenen Schutz: Eine Seite, die nicht
     gebaut werden kann, faellt weg (Pfad in `ausgefallen`, Pruefpunkt `seite_fehler` mit nur dem Ausnahme-Typ in
     `fehler`); die andere Seite und alle Notizen werden trotzdem geschrieben.
 
     Stand-Ordner der Analyse: der des Skills (`stand_unter` oder `vermessen.stand_finden`); fehlt er, entfaellt
-    der Analyse-Abschnitt. `aufbau`: siehe `seite_zustand`."""
+    der Analyse-Abschnitt. `aufbau`, `hinweise`: siehe `seite_zustand`."""
     fehler = fehler if fehler is not None else []
     ausgefallen = ausgefallen if ausgefallen is not None else []
     ergebnis: list[Seite] = []
@@ -312,7 +315,7 @@ def seiten(graph: Graph, wurzel: Path, pruefliste: Mapping[str, Sequence[Mapping
             stand = None
         analyse = analyse_zusammenfassung_lesen(stand)
         return Seite(ZUSTAND_REL, lambda i, p: seite_zustand(graph, analyse, pruefliste, ordner=ordner, index_name=i,
-                                                              pruefliste_name=p, aufbau=aufbau))
+                                                              pruefliste_name=p, aufbau=aufbau, hinweise=hinweise))
 
     versuchen(MITBAUEN_REL, mitbauen)
     versuchen(ZUSTAND_REL, zustand)

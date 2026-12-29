@@ -100,6 +100,7 @@ from . import anker, bauen, ketten_seed, korpus, messbaum, render_ereignisse, re
 from . import rowboat_erzaehlt
 from . import erstbefuellung as erst_mod
 from . import neue_spaces as neue_spaces_mod
+from . import anmeldung
 from . import aussagen as au
 from . import waechter
 from .anker import Beleg
@@ -667,8 +668,19 @@ class _Lauf:
             return False
         if u == "keine_aenderung":
             index = self.konfig.rowboat_wissen / self.konfig.rowboat_notizen / f"{rowboat.INDEX_NAME}.md"
-            return self.rowboat_geaendert or not index.is_file() or self._aufbau_offen()
+            return (self.rowboat_geaendert or not index.is_file() or self._aufbau_offen()
+                    or self._anmeldung_offen())
         return True
+
+    def _anmeldung_offen(self) -> bool:
+        """Sagt die Seite `Zustand` etwas anderes ueber die Anmeldung der Claude-CLI, als jetzt gilt?"""
+        seite = self.konfig.rowboat_wissen / self.konfig.rowboat_notizen / rowboat_seiten.ZUSTAND_REL
+        try:
+            text = seite.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return False
+        soll = anmeldung.hinweise(self.konfig)
+        return any(z not in text for z in soll) if soll else anmeldung.HINWEIS_ANFANG in text
 
     # ----- Aufbau-Seiten (Selbstdoku Stufe 1) -----
 
@@ -765,7 +777,8 @@ class _Lauf:
         # Mitbauen und Zustand, deterministisch; Zustand zaehlt dieselben offenen Punkte wie die Pruefliste
         zusatz: list[object] = list(rowboat_seiten.seiten(
             graph, self.repo, {"offen": rowboat.offene_ohne_erledigte(liste["offen"], vermerke)},
-            ordner=konfig.rowboat_notizen, fehler=punkte, ausgefallen=ausgefallen, aufbau=aufbau_zustand))
+            ordner=konfig.rowboat_notizen, fehler=punkte, ausgefallen=ausgefallen, aufbau=aufbau_zustand,
+            hinweise=anmeldung.hinweise(konfig)))
         ausgefallen += aufbau_ausgefallen
         links = rowboat_seiten.index_links(konfig.rowboat_notizen)
         systemseite = konfig.rowboat_wissen / konfig.rowboat_notizen / aufbau_seiten.SYSTEM_REL
@@ -2477,7 +2490,11 @@ def tick(konfig: Konfig, *, jetzt: datetime, erzwingen: bool = False, laufzeit: 
         if not frei:
             melden("Sperre: ein anderer Lauf hält tick.lock – übersprungen (laeuft_schon)")
             return TickErgebnis(f"{jetzt:%Y-%m-%dT%H:%M:%S}", [], 0, 0, 0, 0, None, "laeuft_schon")
+        if not ohne_llm:
+            anmeldung.nachsehen(konfig)
         ergebnis = lauf.laufen()
         if not ohne_llm:  # auch nach einem uebersprungenen Lauf; `laufzeit` ist die echte, nicht die zaehlende
             _aufbau_schritt(konfig, jetzt=jetzt, laufzeit=laufzeit, budget=budget, uhr=uhr, melden=melden)
+        if (satz := anmeldung.satz(konfig)) is not None:
+            melden(f"Anmeldung: {satz}")
         return ergebnis

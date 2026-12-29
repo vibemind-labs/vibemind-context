@@ -136,6 +136,7 @@ Das ist der Ordner, in dem `doku.marker` liegt. `<repo>` und `<hash>` sind kurze
 | `hauptbaum-<hash>/` | Arbeitskopien am Bezugszweig | ja; das nächste Auschecken dauert länger |
 | `hauptbaum-<hash>.json` | Commits des Hauptbaums | ja; der nächste Schritt schreibt sie neu |
 | `hauptbaum-<hash>.geholt.json` | Zeit des letzten Holens je Zweig | ja; der nächste Schritt holt sofort |
+| `claude-anmeldung.json` | seit wann die Anmeldung der Claude-CLI fehlt, normalerweise nicht da | ja; der nächste gescheiterte Aufruf legt sie neu an |
 
 Dem ganzen Loop gehören `tick.lock`, `messbaum-hooks-leer/` (muss leer bleiben), `pruefliste-<repo>.json` und `notizen-<repo>.json`. Diese Dateien nicht löschen.
 
@@ -160,6 +161,7 @@ Der Grund steht im Log des Loops (`Abbruch: …` oder eine eigene Zeile `Aufbau:
 | `budget:unbekannter_agent` | der Agent fehlt in `config/agent_budget.yaml` | Budget-Zeile eintragen |
 | `budget:modul_fehlt`, `budget:nicht_lesbar` | der Budget-Wächter lässt sich nicht laden oder auslesen | `doku.budget_modul` und die Budget-Datei prüfen |
 | `aufruf:timeout`, `aufruf:exit:<n>`, `aufruf:ungueltig` | das Modell-Werkzeug antwortet nicht, bricht ab oder liefert keine brauchbare Hülle | Anmeldung und Netz prüfen; danach versucht es der Schritt von selbst wieder |
+| `aufruf:exit:<n>:anmeldung` | die Anmeldung der Claude-CLI ist weg. Das Log sagt es in jedem Lauf (`Anmeldung: …`), die Seite `Zustand` ganz oben | `claude auth login`; danach verschwindet der Hinweis von selbst, die laufende Pause wird noch abgewartet |
 | `aufruf:nicht_gefunden`, `aufruf:oserror:<Typ>` | das Werkzeug fehlt oder startet nicht | `doku.claude_bin` prüfen |
 | `aufruf:fehler:<Typ>` | unerwarteter Fehler rund um den Aufruf | Fehler im Code suchen |
 | `speicher` | der Antwort-Speicher (`aufbau-antworten.jsonl`) oder die Störungs-Datei lässt sich nicht schreiben, oder der Speicher ist da, aber nicht lesbar; das Log nennt den Fehler. Es wird nichts mehr gekauft. Ist der Speicher nicht lesbar, bleiben auch die Seiten, wie sie sind | Platz, Rechte und Sperren im lokalen Ordner prüfen; die Datei nicht löschen. Danach geht es von selbst weiter, spätestens nach der Pause |
