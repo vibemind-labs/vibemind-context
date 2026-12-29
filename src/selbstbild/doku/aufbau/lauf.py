@@ -256,7 +256,8 @@ def _merker_kopf(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> dict[st
     einstellungen = json.dumps([
         [[s, konfig.spaces[s].wurzel] for s in e.spaces], sorted(e.zweige), sorted(e.endungen), list(e.ausschluss),
         e.max_zeichen, e.modell, e.karte, sorted(konfig.ausschluss_namen), sorted(konfig.ausschluss_pfade),
-        konfig.rowboat_notizen, speicher.FASSUNG, beschreiber.KURZ_MAX, karte.KARTEN_FASSUNG, seiten.SEITEN_FASSUNG])
+        konfig.rowboat_notizen, speicher.FASSUNG, beschreiber.KURZ_MAX, karte.KARTEN_FASSUNG, karte.PYTHON,
+        seiten.SEITEN_FASSUNG])
     stand = hashlib.sha256()
     for kennung in (*e.spaces, STUFEN):
         daten = _bytes(speicher.stand_pfad(konfig.repo, kennung))

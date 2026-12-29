@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -207,6 +208,16 @@ def test_neue_fassung_der_extraktoren_baut_neu(welt, bauten, monkeypatch):
     karte(welt.konfig, e, hb)
     assert karte_modul.KARTEN_FASSUNG == "3"
     monkeypatch.setattr(karte_modul, "KARTEN_FASSUNG", "4")
+    karte(welt.konfig, e, hb)
+    assert len(bauten) == 2
+
+
+def test_anderes_python_baut_neu(welt, bauten, monkeypatch):
+    """`ast` liest je Version andere Dateien (f-Strings nach PEP 701 erst ab 3.12)."""
+    e, hb = _einst(welt.konfig), _hb(welt)
+    karte(welt.konfig, e, hb)
+    assert karte_modul.PYTHON == f"{sys.version_info[0]}.{sys.version_info[1]}"
+    monkeypatch.setattr(karte_modul, "PYTHON", "9.9")
     karte(welt.konfig, e, hb)
     assert len(bauten) == 2
 

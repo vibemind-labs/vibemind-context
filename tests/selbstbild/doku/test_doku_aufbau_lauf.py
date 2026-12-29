@@ -242,7 +242,7 @@ def test_zweiter_lauf_ohne_aenderung_ruft_nichts(welt, leser, monkeypatch):
     assert len(welt.modell.prompts) == anzahl and _sha(welt.aussen) == kopf
 
 
-@pytest.mark.parametrize("modul, name", [(karte, "KARTEN_FASSUNG"), (seiten, "SEITEN_FASSUNG")])
+@pytest.mark.parametrize("modul, name", [(karte, "KARTEN_FASSUNG"), (karte, "PYTHON"), (seiten, "SEITEN_FASSUNG")])
 def test_neue_fassung_von_karte_oder_seiten_beendet_den_fruehen_ausstieg(welt, leser, monkeypatch, modul, name):
     """Sonst blieben nach einer Code-Aenderung die alten Seiten stehen, bis sich im Space etwas aendert."""
     welt.schritt()
