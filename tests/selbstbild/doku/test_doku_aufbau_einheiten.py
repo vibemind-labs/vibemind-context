@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from selbstbild.doku.aufbau.einheiten import Einheit, bereich_von, einheiten
+from selbstbild.doku.aufbau.einheiten import Einheit, bereich_von, einheiten, nicht_erfasst
 from selbstbild.doku.aufbau.einstellung import AufbauEinstellung
 
 WURZEL = "spaces/x"
@@ -236,3 +236,14 @@ def test_bereich():
     assert bereich_von("spaces/x/claw/tief/a.py", "spaces/x/") == "claw"
     assert bereich_von("spaces/x/a.py", "spaces/x") == "(Wurzel)"
     assert bereich_von("claw/a.py", ".") == "claw"
+
+
+# ---------- Nicht erfasste Dateien ----------
+
+def test_nicht_erfasst_zaehlt_je_bereich_und_endung(baum, e):
+    for rel in ("docs/a.md", "docs/tief/B.MD", "docs/bild.png", "docs/skript.py", "docs/LICENSE", "liesmich.md",
+                "docs/.gitkeep", "node_modules/x.md", "docs/node_modules/y.md"):
+        _schreibe(baum, rel)
+    assert nicht_erfasst(baum, WURZEL, e) == {
+        "docs": {".md": 2, ".png": 1, "": 1}, "(Wurzel)": {".md": 1}}
+    assert nicht_erfasst(baum, WURZEL, e, ausschluss_namen={"tief"})["docs"][".md"] == 1

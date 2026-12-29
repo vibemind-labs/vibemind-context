@@ -193,11 +193,11 @@ def test_ab_60_dateien_je_unterordner_eine_seite(wurzeln):
     unter = {r for r in s if r.startswith("Aufbau/sales-claw/")}
     assert unter == {"Aufbau/sales-claw/claw.md", "Aufbau/sales-claw/claw/kern.md", "Aufbau/sales-claw/claw/rand.md"}
     haupt = s["Aufbau/sales-claw/claw.md"]
-    assert "| Datei |" not in haupt and "Der Bereich steuert den Agenten." in haupt and "```mermaid" in haupt
+    assert "| Datei |" not in haupt and "Der Bereich steuert den Agenten." in haupt and "```mermaid" not in haupt
     assert "- [[Doku/Aufbau/sales-claw/claw/kern]] – kern: 31 Dateien" in haupt
     assert "- [[Doku/Aufbau/sales-claw/claw/rand]] – rand: 30 Dateien" in haupt
     kern = s["Aufbau/sales-claw/claw/kern.md"]
-    assert len(_tabelle(kern)) == 31 and "f31.py" not in kern and "```mermaid" in kern
+    assert len(_tabelle(kern)) == 31 and "f31.py" not in kern and "```mermaid" not in kern
     assert "Zurück: [[Doku/Aufbau/sales-claw/claw]]" in kern
 
 
@@ -259,6 +259,50 @@ def _karte(kanten: list[tuple[str, str, Knoten]]) -> Graph:
     return g
 
 
+def _aufrufe(*paare: tuple[str, str]) -> Graph:
+    """Je (von, nach) ein Aufruf zwischen je einem Symbol der beiden Dateien."""
+    g = Graph()
+    for paar in paare:
+        ids = [f"symbol:sales-claw:{datei}" for datei in paar]
+        for kid, datei in zip(ids, paar):
+            g.knoten_hinzu(Knoten(kid, "symbol", "f", "sales-claw", datei))
+        g.kante_hinzu(Kante(kante_id("ruft_auf", *ids), "ruft_auf", *ids, "extraktor"))
+    return g
+
+
+def test_diagramm_ohne_pfeil_entfaellt_mit_einem_satz():
+    satz = "Kein Diagramm: Hier sind keine Aufrufe belegt. Erfasst werden nur Aufrufe in Python."
+    s = _ein_bereich({"a.py": _fertig(), "b.py": _fertig()})
+    for rel in ("Aufbau/sales-claw.md", "Aufbau/sales-claw/claw.md"):
+        assert "```mermaid" not in s[rel] and s[rel].count(satz) == 1
+    assert "```mermaid" not in s["Aufbau/VibeMind.md"] and satz not in s["Aufbau/VibeMind.md"]
+    s = _ein_bereich({"a.py": _fertig(), "b.py": _fertig()}, graph=_aufrufe((f"{W}/claw/a.py", f"{W}/claw/b.py")))
+    assert "```mermaid" in s["Aufbau/sales-claw/claw.md"] and satz not in s["Aufbau/sales-claw/claw.md"]
+    # nur ausgenommene Dateien: es gibt nichts zu verbinden
+    leer = _ein_bereich({"a.py": Eintrag("ausgenommen", "A", grund="test")})["Aufbau/sales-claw/claw.md"]
+    assert "```mermaid" not in leer and satz not in leer
+
+
+def test_unlesbare_dateien_stehen_dabei():
+    g = Graph()
+    for name in ("b.py", "a.py", "weg.py"):
+        rel = f"{W}/claw/{name}"
+        g.knoten_hinzu(Knoten(f"modul:{rel}", "modul", rel, "sales-claw", rel, {"unlesbar": "ja"}))
+    s = _ein_bereich({x: _fertig() for x in ("a.py", "b.py", "c.py")}, graph=g)["Aufbau/sales-claw/claw.md"]
+    assert "\nNicht lesbar für die Karte, Aufrufe und Routen fehlen: `claw/a.py`, `claw/b.py`\n" in s
+
+
+def test_nicht_erfasste_dateien_stehen_dabei():
+    fremd = {"sales-claw": {"claw": {".md": 12, ".png": 1, "": 2}, "wort|art": {".md": 5}}}
+    s = _bauen(nicht_erfasst=fremd)
+    # gleich unter dem Text, damit ihn niemand fuer den ganzen Ordner haelt
+    assert f"{BEGIN}\n\nNicht erfasst, weil kein Code: 15 (.md: 12, ohne Endung: 2, .png: 1)\n\n" in s[
+        "Aufbau/sales-claw/claw.md"]
+    # ein Ordner ganz ohne Code hat keine Seite
+    assert "\nOrdner ohne Code, deshalb ohne Seite: wort&#124;art (5 Dateien)\n" in s["Aufbau/sales-claw.md"]
+    assert not any("rfasst, weil" in t or "Ordner ohne Code" in t for t in _bauen().values())
+
+
 def test_bereichstabelle_nennt_routen_und_werkzeuge():
     """Der Bau haengt die Kanten an das Symbol, wenn es eines gibt, sonst an das Modul: beide zaehlen zur Datei."""
     g = _karte([("definiert_route", "modul", Knoten("route:GET /x@s", "route", "GET /x")),
@@ -276,14 +320,17 @@ def test_hoechstens_acht_routen_je_zelle():
 
 
 def test_gerechnetes_steht_in_graph_bloecken():
-    s = _ein_bereich({f"k/f{i}.py": _fertig() for i in range(60)})
-    assert len(s) == 4
+    dateien = {f"{W}/{b}/k/f{i}.py": _fertig() for b, n in (("claw", 60), ("rand", 1)) for i in range(n)}
+    graph = _aufrufe((f"{W}/claw/k/f0.py", f"{W}/claw/k/f1.py"), (f"{W}/rand/k/f0.py", f"{W}/claw/k/f1.py"))
+    s = _bauen({"sales-claw": dateien}, {rel: rel.split("/")[2] for rel in dateien}, graph=graph)
+    assert len(s) == 5
+    mit_bild = {"Aufbau/sales-claw.md", "Aufbau/sales-claw/claw.md", "Aufbau/sales-claw/claw/k.md"}
     for rel, text in s.items():
         assert text.count("graph:begin") == text.count(BEGIN) == 1
         assert text.count("graph:end") == text.count(END) == 1
         vorher, rest = text.split(BEGIN)
         innen, nachher = rest.split(END)
-        assert "```mermaid" in innen and nachher == "\n"
+        assert ("```mermaid" in innen) == (rel in mit_bild) and nachher == "\n"
         assert not re.search(r"^(\||- |```)", vorher, re.M)
         assert "```mermaid" not in vorher
         if rel == "Aufbau/VibeMind.md":
@@ -295,7 +342,7 @@ def test_systemseite_sagt_dass_verbindungen_fehlen():
     dateien = {"x": {"x/a/f.py": _fertig()}, "y": {"y/a/f.py": _fertig()}}
     bereich = {"x/a/f.py": "a", "y/a/f.py": "a"}
     text = _bauen(dateien, bereich, wurzeln={})["Aufbau/VibeMind.md"]
-    assert f"```\n\n{satz}\n" in text and text.index(satz) < text.index(END)
+    assert "```" not in text and text.index(BEGIN) < text.index(satz) < text.index(END)
     g = Graph()
     for sp in "xy":
         g.knoten_hinzu(Knoten(f"dienst:{sp}", "dienst", sp, sp))

@@ -14,7 +14,7 @@ from test_doku_aufbau_hauptbaum import (JETZT, Repos, _commit, _git, _neu, _sha,
                                        zweig_anlegen)
 
 from selbstbild.doku import __main__ as cli
-from selbstbild.doku import bauen, stand
+from selbstbild.doku import bauen, korpus, stand
 from selbstbild.doku.aufbau import karte as karte_modul
 from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung
 from selbstbild.doku.aufbau.hauptbaum import Hauptbaum, bereitstellen
@@ -106,6 +106,34 @@ def test_karte_am_hauptbaum_kennt_nur_dateien_des_hauptzweigs(welt):
     assert graph.commit_aussen == _sha(welt.aussen)
 
 
+def _unbelegtes(repo: Path) -> dict[str, str]:
+    return {"summe.py": "class Summe:\n    def update(self): ...\n",
+            "seite.py": "from starlette.routing import Route\nLOG = 'sales.invalid'\n\n\n"
+                        "def f(d):\n    d.update()\n\n\nroutes = [Route('/x', f)]\n"}
+
+
+def _arten(g: Graph) -> set[tuple[str, str]]:
+    return {(k.art, k.nach) for k in g.kanten.values() if k.art in ("ruft_auf", "liest_schreibt", "definiert_route")}
+
+
+def test_karte_zeigt_nur_belegtes_und_kennt_routenlisten(welt):
+    for name, text in _unbelegtes(welt.gegenstelle).items():
+        _commit(welt.gegenstelle, name, text)
+    graph, _ = karte(welt.konfig, _einst(welt.konfig), _hb(welt))
+    assert _arten(graph) == {("ruft_auf", "symbol:a:dienst.helfer"), ("definiert_route", "route:GET /x@a")}
+
+
+def test_auch_die_karte_des_loops_zeigt_nur_belegtes(welt):
+    for name, text in _unbelegtes(welt.sub).items():
+        _commit(welt.sub, name, text)
+    voll = bauen.graph_bauen(welt.konfig, ["a"], None, {"a": korpus.manifest_bauen(
+        welt.konfig.spaces["a"], welt.konfig, "d" * 40)}, sql_defs={}, commit_aussen="d" * 40, commit_sub="")[0]
+    assert len(_arten(voll)) == 2
+    voll.speichern(welt.aussen / "docs" / "graph" / "graph.json", "x")
+    graph, hinweis = karte(welt.konfig, _einst(welt.konfig, karte="loop"), _hb(welt))
+    assert hinweis.startswith("Stand des Loops ") and _arten(graph) == {("definiert_route", "route:GET /x@a")}
+
+
 def test_hinweis_nennt_head_ohne_hauptzweig(welt):
     _git(welt.sub, "remote", "set-head", "origin", "-d")
     hb = _hb(welt)
@@ -177,8 +205,8 @@ def test_neuer_commit_im_repo_des_space_baut_neu_und_ersetzt_die_alte_datei(welt
 def test_neue_fassung_der_extraktoren_baut_neu(welt, bauten, monkeypatch):
     e, hb = _einst(welt.konfig), _hb(welt)
     karte(welt.konfig, e, hb)
-    assert karte_modul.KARTEN_FASSUNG == "2"
-    monkeypatch.setattr(karte_modul, "KARTEN_FASSUNG", "3")
+    assert karte_modul.KARTEN_FASSUNG == "3"
+    monkeypatch.setattr(karte_modul, "KARTEN_FASSUNG", "4")
     karte(welt.konfig, e, hb)
     assert len(bauten) == 2
 

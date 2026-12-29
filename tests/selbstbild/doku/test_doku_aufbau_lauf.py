@@ -26,7 +26,7 @@ from selbstbild.doku import konfig as konfig_modul
 from selbstbild.doku import stand as st
 from selbstbild.doku import tick as tk
 from selbstbild.doku import judge, umschreiben
-from selbstbild.doku.aufbau import baum, beschreiber, hauptbaum, lauf, seiten, speicher, stoerungen
+from selbstbild.doku.aufbau import baum, beschreiber, hauptbaum, karte, lauf, seiten, speicher, stoerungen
 from selbstbild.doku.aufbau.lauf import AufbauErgebnis, schritt
 from selbstbild.doku.konfig import Konfig
 
@@ -240,6 +240,23 @@ def test_zweiter_lauf_ohne_aenderung_ruft_nichts(welt, leser, monkeypatch):
     assert welt.schritt() == AufbauErgebnis(0, 0, 0, 0, None, None)
     assert leser == ["a", "a"] and abgelegt == [False]
     assert len(welt.modell.prompts) == anzahl and _sha(welt.aussen) == kopf
+
+
+@pytest.mark.parametrize("modul, name", [(karte, "KARTEN_FASSUNG"), (seiten, "SEITEN_FASSUNG")])
+def test_neue_fassung_von_karte_oder_seiten_beendet_den_fruehen_ausstieg(welt, leser, monkeypatch, modul, name):
+    """Sonst blieben nach einer Code-Aenderung die alten Seiten stehen, bis sich im Space etwas aendert."""
+    welt.schritt()
+    anzahl = len(welt.modell.prompts)
+    monkeypatch.setattr(modul, name, "neu")
+    assert welt.schritt() == AufbauErgebnis(0, 0, 0, 0, None, None)
+    assert leser == ["a", "a"] and len(welt.modell.prompts) == anzahl
+
+
+def test_seite_nennt_dateien_ohne_code(welt):
+    _commit(welt.gegenstelle, "kern/liesmich.md", "Text\n")
+    welt.schritt()
+    text = {n.rel: n.text for n in seiten.laden(welt.konfig)[0]}["Aufbau/a/kern.md"]
+    assert "Nicht erfasst, weil kein Code: 1 (.md: 1)" in text
 
 
 @pytest.mark.parametrize("zeit", [ABEND, TAG + timedelta(days=1)])

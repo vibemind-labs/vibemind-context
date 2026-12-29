@@ -3,7 +3,8 @@
 Derselbe Bau wie im Tick (`tick._Lauf._voll`): SQL-Definitionen, Manifeste, `bauen.graph_bauen`, Belegzeilen und
 Ereignisse, aber aus dem Hauptbaum und nur fuer die Spaces des Aufbau-Schritts. Ketten, Dienste und die uebrigen Spaces
 kommen aus dem im Hauptbaum committeten `docs/graph/graph.json` (so rekonstruiert auch der Loop ohne Vollgraph); fehlt
-es, enthaelt die Karte nur die gebauten Spaces.
+es, enthaelt die Karte nur die gebauten Spaces. Danach bleibt nur, was belegt ist (`belegt`), auch in der Karte des
+Loops, wenn sie einspringt.
 
 Die Karte liegt nur lokal: `aufbau-karte-<hash>.json` im lokalen Ordner des Loops. Der Hash deckt die Space-Liste, den
 Commit und den eingestellten Zweig jedes Repos, in dem einer dieser Spaces liegt oder das in einem dieser Spaces liegt,
@@ -18,7 +19,7 @@ import hashlib
 import json
 import sys
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,13 +32,14 @@ from ..konfig import Konfig
 from ..schluessel import schwaerzen
 from ..schreibvorgang import GRAPH_JSON, SUBMODUL
 from ..stand import lokaler_ordner, stand_laden, vollgraph_laden
+from . import belegt
 from .einstellung import AufbauEinstellung
 from .hauptbaum import Hauptbaum, repo_der_wurzel, repos_der_wurzeln
 
 __all__ = ["Bau", "karte", "neu_bauen", "speicher_spitze_mb"]
 
 DATEI = "aufbau-karte-"
-KARTEN_FASSUNG = "2"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren oder der Schluessel aendert
+KARTEN_FASSUNG = "3"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren oder der Schluessel aendert
 KEINE_KARTE = "keine Karte verfügbar"
 MAX_GRUND = 200
 
@@ -94,6 +96,12 @@ def _als_bau(graph: Graph, fehler: Mapping[str, int], e: AufbauEinstellung, hb: 
     return Bau(graph, f"{art} {hb.commits[repo][:7]}{', unvollständig' if fehler else ''}", fehler)
 
 
+def _belegen(graph: Graph, konfig: Konfig, spaces: Sequence[str], sql_defs: Collection[str]) -> None:
+    belegt.aufrufe_belegen(graph, konfig, spaces)
+    belegt.tabellen_belegen(graph, sql_defs)
+    belegt.routen_ergaenzen(graph, konfig, spaces)
+
+
 def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> tuple[Graph, dict[str, int]]:
     """(Graph, Zahl der `*_fehler`-Pruefpunkte je Art)."""
     mess = hb.konfig
@@ -110,6 +118,7 @@ def _bauen(e: AufbauEinstellung, hb: Hauptbaum) -> tuple[Graph, dict[str, int]]:
                                       commit_aussen=hb.commits[""], commit_sub=hb.commits.get(SUBMODUL, ""))
     graph = render_ketten.belege_auffrischen(graph, manifeste, mess, sql_defs)
     bauen.ereignisse_einbauen(graph, ereignisse_ex.ereignisse_lesen(mess, hb.wurzel) if mess.ereignisse else [])
+    _belegen(graph, mess, spaces, sql_defs)
     return graph, dict(Counter(p.art for p in punkte if p.art.endswith("_fehler")))
 
 
@@ -147,7 +156,7 @@ def _grund(fehler: Exception) -> str:
     return f"{type(fehler).__name__}: {text[:MAX_GRUND]}" if text else type(fehler).__name__
 
 
-def _karte_des_loops(konfig: Konfig) -> tuple[Graph, str]:
+def _karte_des_loops(konfig: Konfig, e: AufbauEinstellung) -> tuple[Graph, str]:
     """Wie `tick._Lauf._notizen`: Repo-Graph, mit den Symbolen des lokalen Vollgraphs, wenn er zum Stand passt. Der
     Hinweis nennt den aeusseren Commit, aus dem die Symbole stammen."""
     try:
@@ -157,6 +166,8 @@ def _karte_des_loops(konfig: Konfig) -> tuple[Graph, str]:
         voll = vollgraph_laden(konfig, stand.vollgraph_kennung if stand else None)
         if voll is not None:
             graph, commit = mit_schlank(voll.graph, graph), voll.graph.commit_aussen
+        _belegen(graph, konfig, [n for n in dict.fromkeys(e.spaces) if n in konfig.spaces],
+                 sql_ex.sql_definitionen(konfig)[0])
     except Exception:  # noqa: BLE001 - ohne Karte entstehen die Seiten ohne gerechnete Teile
         return Graph(), KEINE_KARTE
     return graph, f"Stand des Loops {commit[:7]}"
@@ -182,7 +193,7 @@ def karte(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, *,
             zeile = f"Karte: Bau am Hauptbaum gescheitert, es gilt die Karte des Loops ({_grund(fehler)})"
     if zeile is not None and melden is not None:
         melden(zeile)
-    return ergebnis if ergebnis is not None else _karte_des_loops(konfig)
+    return ergebnis if ergebnis is not None else _karte_des_loops(konfig, e)
 
 
 # ---------- Messung ----------
