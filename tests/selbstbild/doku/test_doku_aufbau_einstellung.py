@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from doku_vm import VORLAGE
 
-from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
-from selbstbild.doku.konfig import Konfig, KonfigFehler, aus_regeln
+from selbstbild.doku.aufbau.einstellung import AufbauEinstellung, einstellung, fuer_aufbau, im_fenster, zweig_fuer
+from selbstbild.doku.konfig import Konfig, KonfigFehler, SpaceKonfig, aus_regeln
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "aufbau_regeln" / "selbstbild.yaml"
 STUFE7 = Path(__file__).resolve().parents[3] / "docs" / "selbstbild" / "STUFE7.md"
@@ -158,3 +158,38 @@ def test_schnipsel_in_stufe7_ist_der_getestete_block():
     schnipsel = _aufbau_zeilen(STUFE7)
     assert len(schnipsel) == 1
     assert schnipsel == _aufbau_zeilen(FIXTURE)
+
+
+# ---------- Eigene Spaces und Ausschluesse des Aufbau-Schritts ----------
+
+def test_wurzeln_gelten_nur_fuer_den_aufbau_schritt(tmp_path):
+    konfig = _laden(tmp_path, "{wurzeln: {neu: x/neu}, ausschluss_pfade: [x/neu/fremd]}")
+    assert "neu" not in konfig.spaces and "x/neu/fremd" not in konfig.ausschluss_pfade
+    eigen = fuer_aufbau(konfig)
+    assert eigen.spaces["neu"] == SpaceKonfig("neu", "x/neu", "decorator")
+    assert {n: s for n, s in eigen.spaces.items() if n != "neu"} == konfig.spaces
+    assert eigen.ausschluss_pfade == konfig.ausschluss_pfade | {"x/neu/fremd"}
+    assert fuer_aufbau(eigen) == eigen
+
+
+def test_ohne_eigene_spaces_bleibt_die_konfig(konfig):
+    assert fuer_aufbau(konfig) == konfig
+
+
+def test_wurzel_eines_konfigurierten_space_ist_konfigfehler(tmp_path):
+    vorhanden = next(iter(_laden(tmp_path).spaces))
+    with pytest.raises(KonfigFehler, match=f"aufbau.wurzeln.*{vorhanden}"):
+        _laden(tmp_path, f"{{wurzeln: {{{vorhanden}: x/y}}}}")
+
+
+@pytest.mark.parametrize("wert", ["[a]", "null", "{neu: ''}", "{neu: ../x}", "{neu: /x}", "{neu: 7}", "{7: x}",
+                                  "{'': x}", "{../neu: x}", "{_stufen: x}"])
+def test_ungueltige_wurzeln_sind_konfigfehler(tmp_path, wert):
+    with pytest.raises(KonfigFehler, match="aufbau.wurzeln"):
+        _laden(tmp_path, f"{{wurzeln: {wert}}}")
+
+
+@pytest.mark.parametrize("wert", ["a", "['']", "[../x]", "[7]", "null"])
+def test_ungueltige_ausschluss_pfade_sind_konfigfehler(tmp_path, wert):
+    with pytest.raises(KonfigFehler, match="aufbau.ausschluss_pfade"):
+        _laden(tmp_path, f"{{ausschluss_pfade: {wert}}}")

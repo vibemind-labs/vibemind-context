@@ -84,6 +84,8 @@ def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
         "fassung": KARTEN_FASSUNG, "python": PYTHON, "spaces": spaces,
         "commits": {r: hb.commits[r] for r in repos},
         "zweige": {r: z for r, z in hb.zweige if r in repos},
+        "wurzeln": {n: hb.konfig.spaces[n].wurzel for n in spaces},
+        "ausschluss": [sorted(hb.konfig.ausschluss_namen), sorted(hb.konfig.ausschluss_pfade)],
         "basis": hashlib.sha256(basis.read_bytes()).hexdigest() if basis.is_file() else "fehlt",
     }, sort_keys=True)
     return lokaler_ordner(konfig) / f"{DATEI}{hashlib.sha256(schluessel.encode('utf-8')).hexdigest()[:12]}.json"

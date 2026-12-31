@@ -27,6 +27,7 @@ from selbstbild.doku import stand as st
 from selbstbild.doku import tick as tk
 from selbstbild.doku import judge, umschreiben
 from selbstbild.doku.aufbau import baum, beschreiber, hauptbaum, karte, lauf, seiten, speicher, stoerungen
+from selbstbild.doku.aufbau.einstellung import einstellung
 from selbstbild.doku.aufbau.lauf import AufbauErgebnis, schritt
 from selbstbild.doku.konfig import Konfig
 
@@ -1524,3 +1525,31 @@ def test_modi_schliessen_sich_aus(welt, paar, capsys):
     with pytest.raises(SystemExit):
         _befehl(welt, *paar)
     assert "not allowed with" in capsys.readouterr().err
+
+
+# ---------- Eigene Spaces des Aufbau-Schritts ----------
+
+def test_eigener_space_wird_beschrieben_ohne_im_loop_zu_stehen(welt):
+    welt.aufbau(spaces=["neu"], wurzeln={"neu": "sub"}, ausschluss_pfade=["sub/rand"])
+    erg = welt.schritt(ABEND)
+    assert (erg.beschrieben, erg.offen, erg.abbruch) == (2, 0, None)
+    assert set(welt.stand("neu")) == {"sub/kern/dienst.py", "sub/kern/klient.py"}
+    assert "neu" not in welt.konfig.spaces
+    notizen, _, zustand = seiten.laden(welt.konfig)
+    assert "Aufbau/neu/kern.md" in {n.rel for n in notizen}
+    assert "- Ausgelassen, nicht beschrieben: sub/rand" in zustand
+    anzahl = len(welt.modell.prompts)
+    assert welt.schritt(ABEND).abbruch is None and len(welt.modell.prompts) == anzahl
+
+
+def test_spaces_kommen_nacheinander_in_der_reihenfolge_der_liste(welt):
+    welt.aufbau(spaces=["zuerst", "danach"], wurzeln={"zuerst": "sub/rand", "danach": "sub/kern"}, je_lauf_fenster=2)
+    welt.schritt(ABEND)
+    assert welt.modell.dateien[0] == "sub/rand/x.py"  # obwohl `kern/dienst.py` mehr eingehende Aufrufe hat
+
+
+def test_status_kennt_eigene_spaces(welt):
+    welt.aufbau(spaces=["neu"], wurzeln={"neu": "sub"})
+    welt.schritt(ABEND)
+    e = einstellung(welt.konfig)
+    assert lauf.status(welt.konfig, e, jetzt=ABEND, budget=welt.budget)["spaces"][0]["fertig"] == 3

@@ -63,7 +63,7 @@ from ..stand import _atomar, lokaler_ordner, repo_schluessel, stand_laden
 from ..typen import Pruefpunkt
 from . import baum, beschreiber, diagramm, hauptbaum, karte, seiten, speicher
 from .einheiten import Einheit, bereich_von, einheiten, nicht_erfasst
-from .einstellung import AufbauEinstellung, einstellung, im_fenster, zweig_fuer
+from .einstellung import AufbauEinstellung, einstellung, fuer_aufbau, im_fenster, zweig_fuer
 from .hauptbaum import Hauptbaum
 from .speicher import Eintrag
 from .stoerungen import Stoerungen
@@ -518,7 +518,9 @@ class _Schritt:
         # ein offener Eintrag ohne heutige Datei (Entfernen-Sperre) wird uebergangen
         offen = [rel for rel in self.offene() if rel in self.einheit
                  and self.stoerungen.gestoert(rel, self.einheit[rel].fingerabdruck) == gestoerte]
-        for rel in baum.ordnen(offen, self.geaendert, aufrufe.eingehend):
+        platz = {space: i for i, space in enumerate(self.e.spaces)}
+        rang = {rel: platz[space] for space, stand in self.dateien.items() for rel in stand}
+        for rel in baum.ordnen(offen, self.geaendert, aufrufe.eingehend, rang):
             einheit = self.einheit[rel]
             merkmal = speicher.schluessel("datei", einheit.fingerabdruck or "")
             satz = self._satz(merkmal)
@@ -678,6 +680,9 @@ class _Schritt:
                                         self.zurueckgestellte_stufen())
         zustand += [f"- Dokumentierter Stand {seiten._maskiert(r) or seiten.AUSSEN}: {hinweise[r]}{zusatz}"
                     for r in sorted(hinweise)]
+        if self.e.ausschluss_pfade:
+            ausgelassen = ", ".join(map(seiten._maskiert, sorted(self.e.ausschluss_pfade)))
+            zustand.append(f"- Ausgelassen, nicht beschrieben: {ausgelassen}")
         seiten.ablegen(self.konfig, notizen, zustand)
         self.stoerungen.gelungen("seiten")
 
@@ -818,6 +823,7 @@ def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = s
         e = einstellung(konfig)
         if not e.aktiv:
             return AufbauErgebnis(0, 0, 0, 0, None, None)
+        konfig = fuer_aufbau(konfig)
         start = uhr()
         for space in e.spaces:
             if space not in konfig.spaces:
@@ -881,6 +887,7 @@ def _status_hinweis(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, repo: s
 def status(konfig: Konfig, e: AufbauEinstellung, *, jetzt: datetime, budget: Any = None) -> dict[str, object]:
     """Zahlen je Space, Zurueckgestelltes, Ruhendes, Pause, Budget heute und Stand des Hauptbaums. Holt und schreibt
     nichts, ruft kein Modell und braucht keine Sperre. Jeder Space aus `e.spaces` muss konfiguriert sein."""
+    konfig = fuer_aufbau(konfig)
     hb = _vorhandener_baum(konfig, e)
     stoerungen = Stoerungen(konfig, jetzt=jetzt, melden=lambda _zeile: None)  # liest nur
     dateien: dict[str, dict[str, Eintrag]] = {}

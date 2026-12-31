@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time
 
 from .. import erstbefuellung
-from ..konfig import Konfig
+from ..konfig import Konfig, SpaceKonfig
 
-__all__ = ["AufbauEinstellung", "einstellung", "im_fenster", "zweig_fuer"]
+__all__ = ["AufbauEinstellung", "einstellung", "fuer_aufbau", "im_fenster", "zweig_fuer"]
 
 AGENT_VORGABE = "doku-beschreiber"
 MODELL_VORGABE = "haiku"
@@ -39,6 +39,7 @@ class AufbauEinstellung:
     max_zeichen: int
     karte: str  # hauptzweig | loop
     zweige: tuple[tuple[str, str], ...] = ()  # (Repo-Pfad relativ zum aeusseren Repo, "" = aussen; Zweigname)
+    ausschluss_pfade: tuple[str, ...] = ()  # nur dieser Schritt, zusaetzlich zu `Konfig.ausschluss_pfade`
 
 
 def einstellung(konfig: Konfig) -> AufbauEinstellung:
@@ -59,7 +60,19 @@ def einstellung(konfig: Konfig) -> AufbauEinstellung:
         max_zeichen=roh.get("max_zeichen", MAX_ZEICHEN_VORGABE),
         karte=roh.get("karte", KARTE_VORGABE),
         zweige=tuple(roh.get("zweige", {}).items()),
+        ausschluss_pfade=tuple(roh.get("ausschluss_pfade", ())),
     )
+
+
+def fuer_aufbau(konfig: Konfig) -> Konfig:
+    """`konfig`, wie der Aufbau-Schritt sie sieht: dazu die Spaces aus `aufbau.wurzeln` und die Pfade aus
+    `aufbau.ausschluss_pfade`. Der uebrige Loop (KETTEN.md, Judge, Graph) kennt beide nicht: jeder Space unter
+    `doku.spaces` kostet dort eigene Pruefungen."""
+    wurzeln = konfig.aufbau.get("wurzeln", {})
+    return replace(
+        konfig,
+        spaces=konfig.spaces | {name: SpaceKonfig(name, wurzel, "decorator") for name, wurzel in wurzeln.items()},
+        ausschluss_pfade=konfig.ausschluss_pfade | set(einstellung(konfig).ausschluss_pfade))
 
 
 def zweig_fuer(e: AufbauEinstellung, repo_rel: str) -> str | None:

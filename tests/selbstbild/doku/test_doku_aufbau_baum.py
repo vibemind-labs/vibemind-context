@@ -18,6 +18,8 @@ from test_doku_aufbau_beschreiber import (  # noqa: F401  (Fixtures `konfig` und
 
 from selbstbild.doku.aufbau import baum
 from selbstbild.doku.aufbau.baum import (
+    TEXT_MAX_WOERTER,
+    TEXT_ZIEL_WOERTER,
     Stufe,
     kinder_fingerabdruck,
     ordnen,
@@ -165,8 +167,8 @@ def test_umbruch_im_text_wird_ein_leerzeichen(umbruch):
     assert stufe_pruefen(_roh(text=f"Eins.{umbruch}Zwei.")) == ({"kurz": KURZ, "text": "Eins. Zwei."}, None)
 
 
-def test_stufentext_ueber_120_woerter_ist_fehlversuch():
-    text = " ".join(["wort"] * 120)
+def test_stufentext_ueber_der_grenze_ist_fehlversuch():
+    text = " ".join(["wort"] * TEXT_MAX_WOERTER)
     assert stufe_pruefen(_roh(text=text)) == ({"kurz": KURZ, "text": text}, None)
     assert stufe_pruefen(_roh(text=text + "\nwort")) == (None, "ungueltig:text_laenge")
 
@@ -313,3 +315,15 @@ def test_stufe_bei_unlesbarem_speicher_kein_aufruf(konfig, e):
 def test_stufe_schreiben_wirft_nie(konfig, e):
     # ein Budget ohne `pruefen` ist ein unerwarteter Fehler
     assert _schreiben(konfig, e, FakeLaufzeit(ROH), object()) == (None, "fehler:AttributeError", False)
+
+
+def test_ordnen_space_fuer_space_geaenderte_bleiben_vorn():
+    rang = {"b1": 0, "b2": 0, "a1": 1, "a2": 1}
+    assert ordnen(["a1", "a2", "b1", "b2"], {"a2"}, {"a1": 9, "b2": 1}, rang) == ["a2", "b2", "b1", "a1"]
+
+
+def test_text_etwas_ueber_dem_ziel_wird_angenommen():
+    """Verlangt wird weniger, als angenommen wird: sonst faellt eine bezahlte Antwort knapp durch."""
+    assert TEXT_ZIEL_WOERTER == 120
+    text = " ".join(["wort"] * (TEXT_ZIEL_WOERTER + 40))
+    assert stufe_pruefen(_roh(text=text)) == ({"kurz": KURZ, "text": text}, None)
