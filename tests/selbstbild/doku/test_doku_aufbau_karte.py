@@ -495,3 +495,12 @@ def test_schluessel_nennt_nur_repos_und_zweige_des_space(welt, innen):
     assert len({pfad(), pfad(("sub", "main")), pfad(("sub/innen", "main"))}) == 3
     fremd = dataclasses.replace(hb, commits={**hb.commits, "sub2": "a" * 40, "": "b" * 40})
     assert karte_modul._pfad(welt.konfig, e, fremd) == pfad()
+
+
+def test_andere_ausschluesse_oder_wurzeln_sind_eine_andere_karte(welt, bauten):
+    konfig, hb = welt.konfig, _hb(welt)
+    e = _einst(konfig)
+    karte(konfig, e, hb)
+    enger = dataclasses.replace(hb, konfig=dataclasses.replace(hb.konfig, ausschluss_pfade=frozenset({"sub/weg"})))
+    karte(konfig, e, enger)
+    assert len(bauten) == 2

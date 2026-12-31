@@ -36,12 +36,13 @@ from . import belegt
 from .einstellung import AufbauEinstellung
 from .hauptbaum import Hauptbaum, repo_der_wurzel, repos_der_wurzeln
 
-__all__ = ["Bau", "karte", "neu_bauen", "speicher_spitze_mb"]
+__all__ = ["MIN_FREI_MB", "Bau", "bau_noetig", "freier_speicher_mb", "karte", "neu_bauen", "speicher_spitze_mb"]
 
 DATEI = "aufbau-karte-"
 KARTEN_FASSUNG = "3"  # von Hand erhoehen, wenn sich die Ausgabe der Extraktoren oder der Schluessel aendert
 PYTHON = f"{sys.version_info[0]}.{sys.version_info[1]}"  # neuere Schreibweisen liest erst ein neueres `ast`
 KEINE_KARTE = "keine Karte verfügbar"
+MIN_FREI_MB = 1800  # darunter kein Bau: mit 26 Spaces braucht er rund 750 MB, und der PC hat noch anderes zu tun
 MAX_GRUND = 200
 
 
@@ -84,6 +85,8 @@ def _pfad(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> Path:
         "fassung": KARTEN_FASSUNG, "python": PYTHON, "spaces": spaces,
         "commits": {r: hb.commits[r] for r in repos},
         "zweige": {r: z for r, z in hb.zweige if r in repos},
+        "wurzeln": {n: hb.konfig.spaces[n].wurzel for n in spaces},
+        "ausschluss": [sorted(hb.konfig.ausschluss_namen), sorted(hb.konfig.ausschluss_pfade)],
         "basis": hashlib.sha256(basis.read_bytes()).hexdigest() if basis.is_file() else "fehlt",
     }, sort_keys=True)
     return lokaler_ordner(konfig) / f"{DATEI}{hashlib.sha256(schluessel.encode('utf-8')).hexdigest()[:12]}.json"
@@ -197,7 +200,25 @@ def karte(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum, *,
     return ergebnis if ergebnis is not None else _karte_des_loops(konfig, e)
 
 
+def bau_noetig(konfig: Konfig, e: AufbauEinstellung, hb: Hauptbaum) -> bool:
+    """Muesste `karte` fuer diesen Stand neu bauen?"""
+    return e.karte == "hauptzweig" and not _pfad(konfig, e, hb).is_file()
+
+
 # ---------- Messung ----------
+
+def freier_speicher_mb() -> int | None:
+    """Freier Arbeitsspeicher des Rechners in MB; None ausserhalb von Windows oder wenn er nicht lesbar ist."""
+    if sys.platform != "win32":
+        return None
+
+    class _Stand(ctypes.Structure):  # MEMORYSTATUSEX
+        _fields_ = [("laenge", ctypes.c_ulong), ("auslastung", ctypes.c_ulong), ("gesamt", ctypes.c_ulonglong),
+                    ("frei", ctypes.c_ulonglong), ("_rest", ctypes.c_ulonglong * 5)]
+
+    s = _Stand(laenge=ctypes.sizeof(_Stand))
+    return int(s.frei // 2**20) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)) else None
+
 
 def speicher_spitze_mb() -> float | None:
     """Spitze des Arbeitsspeichers dieses Prozesses in MB; None, wenn sie nicht lesbar ist. Nicht aus

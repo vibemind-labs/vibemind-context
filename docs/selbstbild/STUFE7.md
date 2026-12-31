@@ -81,7 +81,7 @@ Abschnitt `doku.aufbau` in `selbstbild.yaml`. Ein unbekannter Schlüssel oder ei
 | Schlüssel | Vorgabe | Bedeutung |
 |---|---|---|
 | `aktiv` | `false` | schaltet den Schritt ein |
-| `spaces` | leer | Spaces, die beschrieben werden; jeder muss unter `doku.spaces` stehen |
+| `spaces` | leer | Spaces, die beschrieben werden, einer nach dem anderen in dieser Reihenfolge; jeder muss unter `doku.spaces` oder `wurzeln` stehen |
 | `agent` | `doku-beschreiber` | Name des Agenten im Budget |
 | `modell` | `haiku` | Modell für Dateien und Stufen |
 | `von`, `bis` | `"22:00"`, `"00:00"` | Zeitfenster des Erstlaufs in Ortszeit, `bis` zählt nicht mehr dazu; Anführungszeichen sind Pflicht |
@@ -93,6 +93,8 @@ Abschnitt `doku.aufbau` in `selbstbild.yaml`. Ein unbekannter Schlüssel oder ei
 | `max_zeichen` | `24000` | bis hierhin geht der ganze Inhalt ans Modell; darüber nur die ersten 80 Zeilen und je Symbol drei Zeilen |
 | `karte` | `hauptzweig` | `hauptzweig`: eigene Karte am Bezugszweig; `loop`: die vorhandene Karte des Loops |
 | `zweige` | leer | Bezugszweig je Repo, siehe nächster Abschnitt |
+| `wurzeln` | leer | Name und Pfad weiterer Spaces, z. B. `beispiel: spaces/beispiel`. Nur dieser Schritt kennt sie. Ein Space unter `doku.spaces` geht dagegen auch in KETTEN.md und die Prüfungen des Loops ein und kostet dort eigene Aufrufe |
+| `ausschluss_pfade` | leer | Ordner, die nur dieser Schritt auslässt, z. B. eingebetteter Fremdcode; sie stehen auf der Zustandsseite |
 
 `doku.ausschluss_namen` und `doku.ausschluss_pfade` gelten zusätzlich. Ordner, die sie nennen, betritt der Schritt nicht.
 
@@ -165,6 +167,7 @@ Der Grund steht im Log des Loops (`Abbruch: …` oder eine eigene Zeile `Aufbau:
 | `aufruf:nicht_gefunden`, `aufruf:oserror:<Typ>` | das Werkzeug fehlt oder startet nicht | `doku.claude_bin` prüfen |
 | `aufruf:fehler:<Typ>` | unerwarteter Fehler rund um den Aufruf | Fehler im Code suchen |
 | `speicher` | der Antwort-Speicher (`aufbau-antworten.jsonl`) oder die Störungs-Datei lässt sich nicht schreiben, oder der Speicher ist da, aber nicht lesbar; das Log nennt den Fehler. Es wird nichts mehr gekauft. Ist der Speicher nicht lesbar, bleiben auch die Seiten, wie sie sind | Platz, Rechte und Sperren im lokalen Ordner prüfen; die Datei nicht löschen. Danach geht es von selbst weiter, spätestens nach der Pause |
+| `speicher_knapp` | die Karte muss neu gebaut werden, aber unter Windows sind weniger als 1800 MB Arbeitsspeicher frei | nichts, der nächste Schritt versucht es wieder; bleibt es dabei, Programme schließen |
 | `pause` | nach einer Störung ruft der Schritt eine Zeit lang kein Modell | abwarten oder nach der Reparatur die Störungs-Datei löschen |
 | `zeit` | die 240 Sekunden sind um | nichts, der nächste Schritt macht weiter |
 | `seiten` | die Seiten ließen sich nicht bauen oder ablegen; der Stand ist committet | Zeile im Log lesen, Platz und Rechte im lokalen Ordner prüfen; der nächste Schritt holt die Seiten ohne Aufruf nach |
@@ -302,7 +305,6 @@ Wieder nach vorn geht es wie beim Ausrollen: erst der Code, dann der Block.
 ## Bekannte Grenzen
 
 - **Struktur der Unter-Repos:** Welche Unter-Repos es gibt, bestimmt der `HEAD` der Checkouts, nicht der Bezugszweig. Ein Repo, das nur am Bezugszweig dazukommt, bleibt ohne Meldung ein leerer Ordner. Eines, das dort entfernt wurde, wird weiter ausgecheckt. Ist ein Pfad am Bezugszweig ein Ordner mit Dateien und im Checkout ein Repo, endet der Schritt mit `hauptbaum:fremder_pfad:…`.
-- **Karte und Regeldatei:** Der Schlüssel der gemerkten Karte deckt die Repos der gewählten Spaces, nicht die Regeldatei. Nach einer Änderung an einer Space-Wurzel oder an den Ausschlüssen `aufbau-karte-<hash>.json` und `aufbau-stand-<repo>.json` löschen. Die Karte allein reicht nicht: Lief inzwischen ein Tick, endet der nächste Schritt früh und baut sie ohne Meldung nicht neu.
 - **Karte und Dateien außerhalb:** Änderungen nur an Dienstlisten, Compose-Dateien oder SQL außerhalb der Space-Repos bauen die Karte nicht neu. Wer sie sofort braucht, löscht `aufbau-karte-<hash>.json` und `aufbau-stand-<repo>.json`.
 - **Repos außerhalb der gewählten Spaces:** Der Schritt holt sie nicht. Sie stehen an ihrem letzten lokal bekannten Hauptzweig; die Karte kann dort zurückliegen, bis etwas anderes sie holt.
 - **Gelöschter Zweig:** Ein auf `origin` gelöschter Zweig wird weiter benutzt, solange der Checkout ihn unter `refs/remotes/origin/` kennt.

@@ -47,7 +47,7 @@ from . import dienste, messbaum, messen, umschreiben
 from . import konfig as konfig_modul
 from . import tick as tk
 from .aufbau import hauptbaum, karte
-from .aufbau.einstellung import AufbauEinstellung, einstellung
+from .aufbau.einstellung import AufbauEinstellung, einstellung, fuer_aufbau
 from .extraktoren.compose import compose_lesen
 from .konfig import Konfig, KonfigFehler
 
@@ -405,7 +405,7 @@ def _aufbau_einstellung(konfig: Konfig, args: argparse.Namespace) -> AufbauEinst
         e = dataclasses.replace(e, zweige=tuple(_zweige_lesen(args.zweig).items()))
     if not e.spaces:
         raise KonfigFehler("keine Spaces: --spaces a,b angeben oder doku.aufbau.spaces setzen")
-    unbekannt = sorted(set(e.spaces) - set(konfig.spaces))
+    unbekannt = sorted(set(e.spaces) - set(fuer_aufbau(konfig).spaces))
     if unbekannt:
         raise KonfigFehler(f"Space nicht konfiguriert: {', '.join(unbekannt)}")
     return e
@@ -415,6 +415,7 @@ def _graph_messen(konfig: Konfig, args: argparse.Namespace, w: Werkzeuge) -> int
     """Dauer (nur der Bau, ohne Holen und Auschecken) und Speicherspitze der Karte am Hauptzweig. Scheitert der Bau,
     ist das ein Fehler: die Karte des Loops waere keine Messung."""
     e = _aufbau_einstellung(konfig, args)
+    konfig = fuer_aufbau(konfig)
     with tk.sperre(konfig.marker.parent) as frei:
         if not frei:
             print("Sperre: ein anderer Lauf hält tick.lock – nicht gemessen", file=sys.stderr)

@@ -27,12 +27,14 @@ from selbstbild.doku import stand as st
 from selbstbild.doku import tick as tk
 from selbstbild.doku import judge, umschreiben
 from selbstbild.doku.aufbau import baum, beschreiber, hauptbaum, karte, lauf, seiten, speicher, stoerungen
+from selbstbild.doku.aufbau.einstellung import einstellung
 from selbstbild.doku.aufbau.lauf import AufbauErgebnis, schritt
 from selbstbild.doku.konfig import Konfig
 
 TAG = datetime(2026, 12, 27, 21, 0)  # Ortszeit, ausserhalb des Fensters 22:00 bis 00:00
 ABEND = datetime(2026, 12, 27, 22, 30)
 AGENT = "doku-beschreiber"
+FREIER_SPEICHER = karte.freier_speicher_mb  # vor dem Ersatz in `conftest.py`
 KLIENT = "from kern.dienst import helfer\n\n\ndef start():\n    return helfer()\n"
 DIENST = "def helfer():\n    return 1\n"
 DATEIEN = {"kern/dienst.py": DIENST, "kern/klient.py": KLIENT, "rand/x.py": "def x():\n    return 2\n"}
@@ -1524,3 +1526,53 @@ def test_modi_schliessen_sich_aus(welt, paar, capsys):
     with pytest.raises(SystemExit):
         _befehl(welt, *paar)
     assert "not allowed with" in capsys.readouterr().err
+
+
+# ---------- Eigene Spaces des Aufbau-Schritts ----------
+
+def test_eigener_space_wird_beschrieben_ohne_im_loop_zu_stehen(welt):
+    welt.aufbau(spaces=["neu"], wurzeln={"neu": "sub"}, ausschluss_pfade=["sub/rand"])
+    erg = welt.schritt(ABEND)
+    assert (erg.beschrieben, erg.offen, erg.abbruch) == (2, 0, None)
+    assert set(welt.stand("neu")) == {"sub/kern/dienst.py", "sub/kern/klient.py"}
+    assert "neu" not in welt.konfig.spaces
+    notizen, _, zustand = seiten.laden(welt.konfig)
+    assert "Aufbau/neu/kern.md" in {n.rel for n in notizen}
+    assert "- Ausgelassen, nicht beschrieben: sub/rand" in zustand
+    anzahl = len(welt.modell.prompts)
+    assert welt.schritt(ABEND).abbruch is None and len(welt.modell.prompts) == anzahl
+
+
+def test_spaces_kommen_nacheinander_in_der_reihenfolge_der_liste(welt):
+    welt.aufbau(spaces=["zuerst", "danach"], wurzeln={"zuerst": "sub/rand", "danach": "sub/kern"}, je_lauf_fenster=2)
+    welt.schritt(ABEND)
+    assert welt.modell.dateien[0] == "sub/rand/x.py"  # obwohl `kern/dienst.py` mehr eingehende Aufrufe hat
+
+
+def test_status_kennt_eigene_spaces(welt):
+    welt.aufbau(spaces=["neu"], wurzeln={"neu": "sub"})
+    welt.schritt(ABEND)
+    e = einstellung(welt.konfig)
+    assert lauf.status(welt.konfig, e, jetzt=ABEND, budget=welt.budget)["spaces"][0]["fertig"] == 3
+
+
+@pytest.mark.parametrize(("frei", "abbruch", "aufrufe"), [(karte.MIN_FREI_MB - 1, "speicher_knapp", 0),
+                                                          (karte.MIN_FREI_MB, None, 7), (None, None, 7)])
+def test_knapper_arbeitsspeicher_verschiebt_nur_den_bau_der_karte(welt, monkeypatch, frei, abbruch, aufrufe):
+    monkeypatch.setattr(karte, "freier_speicher_mb", lambda: frei)
+    assert welt.schritt(ABEND).abbruch == abbruch and len(welt.modell.prompts) == aufrufe
+    if abbruch:
+        assert any("Arbeitsspeicher" in z for z in welt.meldungen)
+        monkeypatch.setattr(karte, "freier_speicher_mb", lambda: karte.MIN_FREI_MB)
+        assert welt.schritt(ABEND).beschrieben == 3  # der naechste Schritt holt alles nach
+
+
+def test_mit_gemerkter_karte_zaehlt_der_freie_speicher_nicht(welt, monkeypatch):
+    welt.schritt(TAG)
+    monkeypatch.setattr(karte, "freier_speicher_mb", lambda: 1)
+    assert welt.schritt(ABEND).beschrieben == 3
+
+
+def test_freier_speicher_ist_messbar():
+    frei = FREIER_SPEICHER()
+    assert frei > 0 if sys.platform == "win32" else frei is None

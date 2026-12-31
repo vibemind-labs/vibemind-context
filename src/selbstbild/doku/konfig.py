@@ -196,9 +196,10 @@ def _erstbefuellung_pruefen(erst: dict[str, Any]) -> None:
 
 AUFBAU_SCHLUESSEL = frozenset({
     "aktiv", "spaces", "agent", "modell", "von", "bis", "je_lauf", "je_lauf_fenster", "reserve", "endungen",
-    "ausschluss", "max_zeichen", "karte", "zweige",
+    "ausschluss", "max_zeichen", "karte", "zweige", "wurzeln", "ausschluss_pfade",
 })
 AUFBAU_KARTEN = ("hauptzweig", "loop")
+_AUFBAU_SPACE = re.compile(r"(?!_stufen$)[A-Za-z0-9_][A-Za-z0-9_-]*")  # wird Dateiname; `_stufen` ist vergeben
 _ZWEIGNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 ZWEIG_MAX_ZEICHEN = 200
 
@@ -229,6 +230,21 @@ def zweige_pruefen(zweige: Any, schluessel: str) -> None:
             raise KonfigFehler(f"{schluessel}: ungueltiger Zweigname fuer {pfad!r}")
 
 
+def _aufbau_pfade_pruefen(aufbau: dict[str, Any]) -> None:
+    """`wurzeln` (Space-Name -> Pfad) und `ausschluss_pfade` (Liste von Pfaden), alle relativ mit `/`."""
+    wurzeln = aufbau.get("wurzeln", {})
+    if not isinstance(wurzeln, dict):
+        raise KonfigFehler("aufbau.wurzeln muss Space-Namen auf Pfade abbilden")
+    for name, pfad in wurzeln.items():
+        if not (isinstance(name, str) and _AUFBAU_SPACE.fullmatch(name)):
+            raise KonfigFehler(f"aufbau.wurzeln: ungueltiger Space-Name {name!r}")
+        if not (pfad and _repo_pfad_gueltig(pfad)):
+            raise KonfigFehler(f"aufbau.wurzeln: ungueltiger Pfad fuer {name!r} (relativ, mit /)")
+    pfade = aufbau.get("ausschluss_pfade", [])
+    if not isinstance(pfade, list) or not all(p and _repo_pfad_gueltig(p) for p in pfade):
+        raise KonfigFehler("aufbau.ausschluss_pfade muss eine Liste relativer Pfade mit / sein")
+
+
 def _aufbau_pruefen(aufbau: dict[str, Any]) -> None:
     """Selbstdoku Stufe 1: Schluessel und Werte des Abschnitts `aufbau`; `von`/`bis` wie bei der Erstbefuellung,
     `karte` aus `AUFBAU_KARTEN`, `zweige` wie in `zweige_pruefen`. Fehlende Schluessel:
@@ -257,6 +273,7 @@ def _aufbau_pruefen(aufbau: dict[str, Any]) -> None:
     if aufbau.get("karte", "hauptzweig") not in AUFBAU_KARTEN:
         raise KonfigFehler(f"aufbau.karte muss {' oder '.join(AUFBAU_KARTEN)} sein")
     zweige_pruefen(aufbau.get("zweige", {}), "aufbau.zweige")
+    _aufbau_pfade_pruefen(aufbau)
 
 
 # Schluessel des Abschnitts `doku:` (alle der alten config/doku_loop.yaml plus die der Stufe 4)
@@ -309,6 +326,11 @@ def _aus_roh(roh: dict[str, Any], repo: Path, *, relativ: bool) -> Konfig:
     deadline = _ganzzahl(roh, "tick_deadline_min", 10)
     max_alter = _ganzzahl(roh, "waechter_max_alter_min", 60)
 
+    aussen = _aussen(roh)
+    doppelt = sorted(set(spaces) & set(aussen["aufbau"].get("wurzeln", {})))
+    if doppelt:
+        raise KonfigFehler(f"aufbau.wurzeln: schon unter doku.spaces: {', '.join(doppelt)}")
+
     return Konfig(
         repo=repo,
         spaces=spaces,
@@ -335,7 +357,7 @@ def _aus_roh(roh: dict[str, Any], repo: Path, *, relativ: bool) -> Konfig:
         rowboat_notizen_aktiv=notizen_aktiv,
         tick_deadline_min=deadline,
         waechter_max_alter_min=max_alter,
-        **_aussen(roh),
+        **aussen,
     )
 
 

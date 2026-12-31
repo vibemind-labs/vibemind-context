@@ -36,11 +36,13 @@ from .einstellung import AufbauEinstellung
 from .speicher import Eintrag, antwort_holen, antwort_merken, schluessel
 
 __all__ = [
-    "TEXT_MAX_WOERTER", "Stufe", "kinder_fingerabdruck", "ordnen", "prompt_stufe", "stufe_pruefen", "stufe_schreiben",
-    "stufen",
+    "TEXT_MAX_WOERTER", "TEXT_ZIEL_WOERTER", "Stufe", "kinder_fingerabdruck", "ordnen", "prompt_stufe", "stufe_pruefen",
+    "stufe_schreiben", "stufen",
 ]
 
-TEXT_MAX_WOERTER = 120
+# Wie bei `KURZ_ZIEL`: verlangt wird weniger, als angenommen wird, sonst fallen bezahlte Antworten knapp durch
+TEXT_ZIEL_WOERTER = 120
+TEXT_MAX_WOERTER = 180
 _FELDER = frozenset({"kurz", "text"})
 _VERBOTENE_TEILE = ("```", "<!--", "-->")
 _VERBOTENE_ANFAENGE = ("#", "|")
@@ -98,11 +100,13 @@ def stufen(dateien: Mapping[str, Mapping[str, Eintrag]], bereich: Mapping[str, s
     return [*bereiche, *spaces, *([_stufe("system", "system", kinder)] if kinder else [])]
 
 
-def ordnen(offen: Sequence[str], war_fertig: Collection[str], eingehend: Mapping[str, int]) -> list[str]:
-    """Reihenfolge der offenen Dateien: geaenderte zuerst (alphabetisch), dann die uebrigen nach der Zahl der
-    eingehenden Aufrufe, bei Gleichstand alphabetisch."""
+def ordnen(offen: Sequence[str], war_fertig: Collection[str], eingehend: Mapping[str, int],
+           rang: Mapping[str, int] = {}) -> list[str]:
+    """Reihenfolge der offenen Dateien: geaenderte zuerst (alphabetisch), dann die uebrigen nach `rang` (Platz ihres
+    Space, damit einer nach dem anderen fertig wird), nach der Zahl der eingehenden Aufrufe und alphabetisch."""
     geaendert = sorted(name for name in offen if name in war_fertig)
-    rest = sorted((name for name in offen if name not in war_fertig), key=lambda name: (-eingehend.get(name, 0), name))
+    rest = sorted((name for name in offen if name not in war_fertig),
+                  key=lambda name: (rang.get(name, 0), -eingehend.get(name, 0), name))
     return [*geaendert, *rest]
 
 
@@ -146,7 +150,7 @@ def prompt_stufe(stufe: Stufe, kanten: Sequence[str], alt: Mapping[str, str] | N
         *bisher,
         "## Regeln",
         f"- `kurz`: genau ein Satz auf Deutsch, höchstens {KURZ_ZIEL} Zeichen, eine Zeile.",
-        f"- `text`: ein Absatz auf Deutsch, höchstens {TEXT_MAX_WOERTER} Wörter, einfacher Fließtext ohne Listen,",
+        f"- `text`: ein Absatz auf Deutsch, höchstens {TEXT_ZIEL_WOERTER} Wörter, einfacher Fließtext ohne Listen,",
         "  Überschriften und Code.",
         "- Sag, was der Teil leistet und wie seine Bestandteile zusammenwirken, für jemanden, der den Code nicht",
         "  kennt; erfinde nichts dazu.",
