@@ -34,6 +34,7 @@ from selbstbild.doku.konfig import Konfig
 TAG = datetime(2026, 12, 27, 21, 0)  # Ortszeit, ausserhalb des Fensters 22:00 bis 00:00
 ABEND = datetime(2026, 12, 27, 22, 30)
 AGENT = "doku-beschreiber"
+FREIER_SPEICHER = karte.freier_speicher_mb  # vor dem Ersatz in `conftest.py`
 KLIENT = "from kern.dienst import helfer\n\n\ndef start():\n    return helfer()\n"
 DIENST = "def helfer():\n    return 1\n"
 DATEIEN = {"kern/dienst.py": DIENST, "kern/klient.py": KLIENT, "rand/x.py": "def x():\n    return 2\n"}
@@ -1553,3 +1554,25 @@ def test_status_kennt_eigene_spaces(welt):
     welt.schritt(ABEND)
     e = einstellung(welt.konfig)
     assert lauf.status(welt.konfig, e, jetzt=ABEND, budget=welt.budget)["spaces"][0]["fertig"] == 3
+
+
+@pytest.mark.parametrize(("frei", "abbruch", "aufrufe"), [(karte.MIN_FREI_MB - 1, "speicher_knapp", 0),
+                                                          (karte.MIN_FREI_MB, None, 7), (None, None, 7)])
+def test_knapper_arbeitsspeicher_verschiebt_nur_den_bau_der_karte(welt, monkeypatch, frei, abbruch, aufrufe):
+    monkeypatch.setattr(karte, "freier_speicher_mb", lambda: frei)
+    assert welt.schritt(ABEND).abbruch == abbruch and len(welt.modell.prompts) == aufrufe
+    if abbruch:
+        assert any("Arbeitsspeicher" in z for z in welt.meldungen)
+        monkeypatch.setattr(karte, "freier_speicher_mb", lambda: karte.MIN_FREI_MB)
+        assert welt.schritt(ABEND).beschrieben == 3  # der naechste Schritt holt alles nach
+
+
+def test_mit_gemerkter_karte_zaehlt_der_freie_speicher_nicht(welt, monkeypatch):
+    welt.schritt(TAG)
+    monkeypatch.setattr(karte, "freier_speicher_mb", lambda: 1)
+    assert welt.schritt(ABEND).beschrieben == 3
+
+
+def test_freier_speicher_ist_messbar():
+    frei = FREIER_SPEICHER()
+    assert frei > 0 if sys.platform == "win32" else frei is None

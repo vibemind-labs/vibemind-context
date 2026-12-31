@@ -156,3 +156,11 @@ def enkel(tmp_path: Path) -> Iterator[Enkel]:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _genug_arbeitsspeicher(monkeypatch):
+    """Ob der Aufbau-Schritt eine Karte baut, haengt in Tests nicht vom freien Speicher des Rechners ab."""
+    from selbstbild.doku.aufbau import karte
+
+    monkeypatch.setattr(karte, "freier_speicher_mb", lambda: None)

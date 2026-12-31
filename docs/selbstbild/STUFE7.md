@@ -167,6 +167,7 @@ Der Grund steht im Log des Loops (`Abbruch: …` oder eine eigene Zeile `Aufbau:
 | `aufruf:nicht_gefunden`, `aufruf:oserror:<Typ>` | das Werkzeug fehlt oder startet nicht | `doku.claude_bin` prüfen |
 | `aufruf:fehler:<Typ>` | unerwarteter Fehler rund um den Aufruf | Fehler im Code suchen |
 | `speicher` | der Antwort-Speicher (`aufbau-antworten.jsonl`) oder die Störungs-Datei lässt sich nicht schreiben, oder der Speicher ist da, aber nicht lesbar; das Log nennt den Fehler. Es wird nichts mehr gekauft. Ist der Speicher nicht lesbar, bleiben auch die Seiten, wie sie sind | Platz, Rechte und Sperren im lokalen Ordner prüfen; die Datei nicht löschen. Danach geht es von selbst weiter, spätestens nach der Pause |
+| `speicher_knapp` | die Karte muss neu gebaut werden, aber unter Windows sind weniger als 1800 MB Arbeitsspeicher frei | nichts, der nächste Schritt versucht es wieder; bleibt es dabei, Programme schließen |
 | `pause` | nach einer Störung ruft der Schritt eine Zeit lang kein Modell | abwarten oder nach der Reparatur die Störungs-Datei löschen |
 | `zeit` | die 240 Sekunden sind um | nichts, der nächste Schritt macht weiter |
 | `seiten` | die Seiten ließen sich nicht bauen oder ablegen; der Stand ist committet | Zeile im Log lesen, Platz und Rechte im lokalen Ordner prüfen; der nächste Schritt holt die Seiten ohne Aufruf nach |

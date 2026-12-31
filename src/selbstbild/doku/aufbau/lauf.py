@@ -844,6 +844,12 @@ def schritt(konfig: Konfig, *, jetzt: datetime, laufzeit: Callable[..., Any] = s
         wartend = _nichts_zu_tun(konfig, e, hb, im_fenster(e, jetzt))
         if wartend is not None:
             return _ohne_arbeit(konfig, e, None, wartend)
+        if karte.bau_noetig(konfig, e, hb):
+            frei = karte.freier_speicher_mb()
+            if frei is not None and frei < karte.MIN_FREI_MB:
+                melden(f"Aufbau: nur {frei} MB Arbeitsspeicher frei, für den Bau der Karte sollen es "
+                       f"{karte.MIN_FREI_MB} sein – nächster Schritt")
+                return _ohne_arbeit(konfig, e, "speicher_knapp")
         lauf = _Schritt(konfig, e, hb, jetzt=jetzt, laufzeit=laufzeit, budget=budget,
                         zeit_um=lambda: uhr() - start >= ZEITGRENZE_S, melden=melden)
         lauf.laufen()
