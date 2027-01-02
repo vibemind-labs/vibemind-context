@@ -97,6 +97,18 @@ def test_kopf_und_stand_auf_jeder_seite():
         assert text.split("\n").count(f"Stand: {HINWEIS}") == 1
 
 
+def test_stand_je_space_auch_auf_unterordner_seiten():
+    viele = {f"{W}/claw/teil{i % 2}/d{i}.py": _fertig() for i in range(seiten.TEILUNG_AB)}
+    b = "spaces/b/kern/x.py"
+    s = _bauen({"sales-claw": viele, "b": {b: _fertig()}}, {**dict.fromkeys(viele, "claw"), b: "kern"},
+               wurzeln={"sales-claw": W, "b": "spaces/b"}, stand_je_space={"sales-claw": "Zweig feat/<x>"})
+    eigene = [t for rel, t in s.items() if rel.startswith("Aufbau/sales-claw")]
+    assert len(eigene) == 4 and all(HINWEIS not in t and "\nStand: Zweig feat/" in t and "<x>" not in t for t in eigene)
+    # ohne eigene Angabe und auf der Systemseite gilt der allgemeine Hinweis
+    for rel in ("Aufbau/VibeMind.md", "Aufbau/b.md", "Aufbau/b/kern.md"):
+        assert f"\nStand: {HINWEIS}\n" in s[rel]
+
+
 def test_texte_und_links_der_drei_ebenen():
     s = _bauen()
     system, space, bereich = s["Aufbau/VibeMind.md"], s["Aufbau/sales-claw.md"], s["Aufbau/sales-claw/claw.md"]

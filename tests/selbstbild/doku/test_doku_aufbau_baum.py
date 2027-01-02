@@ -276,7 +276,7 @@ def test_kaputte_gemerkte_antwort_ist_kein_treffer(konfig, e, gemerkt):
 
 @pytest.mark.parametrize(("antwort", "grund"), [
     (_roh(text=""), "ungueltig:text_leer"),
-    (_roh(kurz="Ruft 192.0.2.5 auf"), "unsauber:adresse"),
+    (_roh(kurz="Ruft 192.0.2.5 auf"), "unsauber:fremdadresse"),
     (_roh(text="Schreibt an wer@example.org."), "unsauber:mail"),
     (subprocess.TimeoutExpired(["claude"], 180), "timeout"),
 ])

@@ -2,7 +2,7 @@
 
 `beschreiben` fragt zuerst den lokalen Antwort-Speicher und geht sonst einmal ueber `judge.abo_aufruf` (Budget vor dem
 Start, Prompt nur ueber stdin, keine Werkzeuge). Die Antwort muss genau `{"kurz": "..."}` sein (`antwort_pruefen`) und
-darf keine Adresse, keinen Rechnernamen und keinen Schluessel nennen (`ausgabe_sauber`), denn sie landet in
+darf keine fremde Adresse, keinen Rechnernamen und keinen Schluessel nennen (`ausgabe_sauber`), denn sie landet in
 committeter Doku. Eine abgelehnte Antwort wird als `fehler` gebucht und nicht gemerkt.
 
 Pfad, Aufruflisten, bisherige Kurzfassung und Dateiinhalt sind nicht vertrauenswuerdig und stehen im Prompt in
@@ -27,7 +27,8 @@ from .speicher import antwort_holen, antwort_merken, schluessel
 
 __all__ = [
     "ADRESSEN_REGEL", "DATEN_HINWEIS", "KURZ_MAX", "KURZ_ZIEL", "MARKUP_REGEL", "UMBRUCH", "antwort_lesen",
-    "antwort_pruefen", "ausgabe_sauber", "beschreiben", "eingabe", "hat_markup", "hat_verbotene_zeichen",
+    "antwort_pruefen", "ausgabe_sauber", "beschreiben", "eingabe", "grund_ueberholt", "hat_markup",
+    "hat_verbotene_zeichen",
     "kurz_pruefen", "laenge_ueberholt", "prompt_datei",
 ]
 
@@ -60,9 +61,14 @@ MARKUP_REGEL = (
 )
 
 _OKTETT = r"(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})"
+_ADRESSE_ENDE = r"(?![0-9]|\.[0-9])"  # keine weitere Ziffer und keine weitere Zifferngruppe: sonst eine Version
+# `127.x.x.x` und `0.0.0.0` meinen immer den eigenen Rechner und verraten nichts
+_EIGENER_RECHNER = rf"(?:127(?:\.{_OKTETT}){{3}}|0\.0\.0\.0){_ADRESSE_ENDE}"
+_ADRESSE_FRUEHER = "unsauber:adresse"  # Grund, als auch der eigene Rechner gesperrt war
 _UNSAUBER: tuple[tuple[str, re.Pattern[str]], ...] = (
-    # links kein Buchstabe, keine Ziffer, kein Punkt und rechts keine weitere Zifferngruppe: sonst eine Version
-    ("adresse", re.compile(rf"(?<![^\W_])(?<!\.){_OKTETT}(?:\.{_OKTETT}){{3}}(?![0-9]|\.[0-9])")),
+    # links kein Buchstabe, keine Ziffer, kein Punkt: sonst eine Version
+    ("fremdadresse", re.compile(
+        rf"(?<![^\W_])(?<!\.)(?!{_EIGENER_RECHNER}){_OKTETT}(?:\.{_OKTETT}){{3}}{_ADRESSE_ENDE}")),
     ("mail", re.compile(r"[\w.+%-]@(?:[\w-]+\.)+[^\W\d_]{2,}")),
     # der Name muss auf die Endung enden: `settings.local.json` ist keiner
     ("rechnername", re.compile(r"[\w-]\.(?:local|lan|internal|ts\.net)(?!\w|\.\w)", re.IGNORECASE)),
@@ -179,6 +185,12 @@ def laenge_ueberholt(grund: str | None) -> bool:
     return zahl.isascii() and zahl.isdecimal() and int(zahl) < KURZ_MAX
 
 
+def grund_ueberholt(grund: str | None) -> bool:
+    """Ist `grund` eine Ablehnung nach einer Regel, die heute milder ist? Dann kann dieselbe Datei heute gelingen. Eine
+    Ablehnung nach der heutigen Regel heisst anders, sonst wuerde dieselbe Datei in jedem Lauf neu gefragt."""
+    return grund == _ADRESSE_FRUEHER or laenge_ueberholt(grund)
+
+
 def kurz_pruefen(roh: str) -> tuple[str | None, str | None]:
     """Ein Wert des Feldes `kurz`: `(kurz, None)` oder `(None, grund)` mit
     `ungueltig:leer|laenge:<Grenze>|zeilen|zeichen|markup`."""
@@ -203,7 +215,7 @@ def antwort_pruefen(roh: str) -> tuple[str | None, str | None]:
 
 
 def ausgabe_sauber(text: str) -> str | None:
-    """None = sauber, sonst `unsauber:adresse|mail|rechnername|schluessel`; der Grund enthaelt nie den Fund."""
+    """None = sauber, sonst `unsauber:fremdadresse|mail|rechnername|schluessel`; der Grund enthaelt nie den Fund."""
     for art, muster in _UNSAUBER:
         if muster.search(text):
             return f"unsauber:{art}"
