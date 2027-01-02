@@ -169,9 +169,13 @@ def test_typnamen_in_eckigen_klammern_sind_erlaubt():
 # ---------- Ausgabe ----------
 
 @pytest.mark.parametrize(("text", "grund"), [
-    ("Ruft 192.0.2.5 auf", "unsauber:adresse"),
-    ("Ruft http://192.0.2.5:8080/x auf.", "unsauber:adresse"),
-    ("Lauscht auf 192.0.2.255.", "unsauber:adresse"),
+    ("Ruft 192.0.2.5 auf", "unsauber:fremdadresse"),
+    ("Ruft http://192.0.2.5:8080/x auf.", "unsauber:fremdadresse"),
+    ("Lauscht auf 192.0.2.255.", "unsauber:fremdadresse"),
+    ("Lauscht auf 127.0.0.1 und ruft 192.0.2.5 auf", "unsauber:fremdadresse"),
+    ("Ruft 192.0.2.127 und 10.0.0.0 auf", "unsauber:fremdadresse"),
+    ("Ruft 227.0.0.1 auf", "unsauber:fremdadresse"),
+    ("Ruft 0.0.0.01 auf", "unsauber:fremdadresse"),
     ("Schreibt an wer.auch@example.org.", "unsauber:mail"),
     ("Fragt nas.local ab", "unsauber:rechnername"),
     ("Fragt den nas.lan-Rechner ab", "unsauber:rechnername"),
@@ -189,11 +193,25 @@ def test_ausgabe_mit_adresse_ist_unsauber(text, grund):
     "Prüft Version 1.2.3.4.5 des Pakets",
     "Prüft 1.2.3 und 192.0.2.256 und 192.0.2.1234",
     "Registriert Routen mit `@app.route` und paket@1.2.3",
+    "Lauscht auf 127.0.0.1:8080 und http://127.0.0.1/x.",
+    "Lauscht auf 0.0.0.0, nicht nur auf 127.0.1.1.",
     "Liest settings.local.json im lokalen Ordner",
     "Hält das WLAN am Laufen (intern, lokal).",
 ])
 def test_ausgabe_ohne_adresse_ist_sauber(text):
     assert ausgabe_sauber(text) is None
+
+
+@pytest.mark.parametrize(("grund", "ueberholt"), [
+    ("unsauber:adresse", True),  # aus der Zeit, als auch 127.0.0.1 gesperrt war
+    ("unsauber:fremdadresse", False),
+    ("unsauber:mail", False),
+    ("ungueltig:markup", False),
+    ("ungueltig:laenge", True),
+    (None, False),
+])
+def test_ueberholte_gruende(grund, ueberholt):
+    assert beschreiber.grund_ueberholt(grund) is ueberholt
 
 
 # ---------- Prompt ----------
@@ -304,7 +322,7 @@ def test_speicher_trifft_kein_aufruf(konfig, e):
 
 @pytest.mark.parametrize(("antwort", "grund"), [
     ("Hier ist die Antwort: " + ROH, "ungueltig:kein_json"),
-    (_roh("Ruft 192.0.2.5 auf"), "unsauber:adresse"),
+    (_roh("Ruft 192.0.2.5 auf"), "unsauber:fremdadresse"),
     (subprocess.TimeoutExpired(["claude"], 180), "timeout"),
 ])
 def test_fehlgeschlagene_antwort_wird_nicht_gemerkt(konfig, e, antwort, grund):

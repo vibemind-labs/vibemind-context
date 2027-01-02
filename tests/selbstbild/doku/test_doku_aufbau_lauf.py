@@ -338,6 +338,45 @@ def test_seiten_hinweis_ohne_commit(karte, seite):
     assert lauf.seiten_hinweis(karte) == seite
 
 
+def test_jede_seite_nennt_den_stand_ihres_space(welt):
+    _git(welt.gegenstelle, "branch", "arbeit")
+    _commit(welt.aussen, "extern/z.py", "def z():\n    return 1\n")
+    _git(welt.aussen, "push", "-q", "origin", "HEAD")
+    welt.aufbau(spaces=["a", "b"], wurzeln={"b": "extern"}, zweige={"sub": "arbeit"})
+    assert welt.schritt().beschrieben == 4
+    stand = {n.rel: next(z for z in n.text.split("\n") if z.startswith("Stand: "))
+             for n in seiten.laden(welt.konfig)[0]}
+    assert stand.pop(seiten.SYSTEM_REL) == "Stand: Hauptzweig, außer a (Zweig arbeit)"
+    assert {s for rel, s in stand.items() if rel.startswith("Aufbau/a")} == {"Stand: Zweig arbeit"}
+    assert {s for rel, s in stand.items() if rel.startswith("Aufbau/b")} == {"Stand: Hauptzweig"}
+
+
+def test_ohne_eigene_karte_gilt_deren_hinweis_fuer_alle_seiten(welt, monkeypatch):
+    def kaputt(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("kein Bau")
+
+    monkeypatch.setattr(lauf.karte, "neu_bauen", kaputt)
+    welt.schritt()
+    staende = {z for n in seiten.laden(welt.konfig)[0] for z in n.text.split("\n") if z.startswith("Stand: ")}
+    assert len(staende) == 1 and staende <= {"Stand: keine Karte verfügbar", "Stand: Stand des Loops"}
+
+
+def test_alte_sperre_wegen_einer_adresse_wird_einmal_wieder_geoeffnet(welt):
+    welt.modell.antwort = '{"kurz": "Ruft 192.0.2.5 auf."}'
+    for _ in range(lauf.MAX_FEHLVERSUCHE):
+        welt.schritt()
+    assert {(e.zustand, e.grund) for e in welt.stand().values()} == {("zurueckgestellt", "unsauber:fremdadresse")}
+    anzahl = len(welt.modell.prompts)
+    welt.schritt()
+    assert len(welt.modell.prompts) == anzahl  # der neue Grund bleibt zurueckgestellt
+    pfad = welt.aussen / STAND_A
+    alt = pfad.read_text(encoding="utf-8").replace("unsauber:fremdadresse", "unsauber:adresse")
+    _commit(welt.aussen, STAND_A, alt)
+    welt.modell.antwort = '{"kurz": "Lauscht auf 127.0.0.1."}'
+    welt.schritt()
+    assert {(e.zustand, e.kurz) for e in welt.stand().values()} == {("fertig", "Lauscht auf 127.0.0.1.")}
+
+
 # ---------- Budget und Grenzen ----------
 
 def test_reserve_bleibt_stehen(welt):

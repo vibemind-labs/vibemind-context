@@ -44,7 +44,7 @@ __all__ = [
     "index_link", "laden", "offen_fuer_rowboat", "zeiger_pfad", "zustand_zeilen",
 ]
 
-SEITEN_FASSUNG = "2"  # von Hand erhoehen, wenn dieselben Eingaben andere Seiten ergeben
+SEITEN_FASSUNG = "3"  # von Hand erhoehen, wenn dieselben Eingaben andere Seiten ergeben
 AUFBAU = "Aufbau"  # Unterordner unter `konfig.rowboat_notizen`
 SYSTEM = "VibeMind"
 SYSTEM_REL = f"{AUFBAU}/{SYSTEM}.md"
@@ -173,8 +173,10 @@ def _teile(rel: str, wurzel: str | None, bereich: str) -> list[str]:
 class _Bauer:
     def __init__(self, texte: Mapping[str, Mapping[str, str]], graph: Graph, stand_hinweis: str,
                  wurzeln: Mapping[str, str], ordner: str,
-                 nicht_erfasst: Mapping[str, Mapping[str, Mapping[str, int]]]) -> None:
+                 nicht_erfasst: Mapping[str, Mapping[str, Mapping[str, int]]],
+                 stand_je_space: Mapping[str, str]) -> None:
         self.nicht_erfasst = nicht_erfasst
+        self.stand_je_space = {space: _maskiert(hinweis) for space, hinweis in stand_je_space.items()}
         self.texte, self.graph, self.wurzeln = texte, graph, wurzeln
         self.stand, self.ordner = _maskiert(stand_hinweis), ordner.strip("/")
         self.notizen: list[Notiz] = []
@@ -215,9 +217,12 @@ class _Bauer:
     def absatz(self, kennung: str, eintraege: Iterable[Eintrag]) -> str:
         return _maskiert(self.stufentext(kennung, "text", eintraege))
 
-    def seite(self, pfad: str, titel: str, zurueck: str, absatz: str | None, block: Sequence[str]) -> None:
+    def seite(self, pfad: str, titel: str, zurueck: str, absatz: str | None, block: Sequence[str],
+              space: str | None = None) -> None:
+        """Seite anlegen; `space` bestimmt die Zeile `Stand:`, ohne ihn (Systemseite) gilt der allgemeine Hinweis."""
+        stand = self.stand if space is None else self.stand_je_space.get(space, self.stand)
         inhalt = "\n".join([
-            f"# {titel}", "", f"Zurück: {self.link(zurueck)}", "", f"Stand: {self.stand}", "",
+            f"# {titel}", "", f"Zurück: {self.link(zurueck)}", "", f"Stand: {stand}", "",
             *([absatz, ""] if absatz else []), BLOCK_BEGIN, "", *block, "", MARKER_END]) + "\n"
         kopf = rowboat_seiten._kopf(hashlib.sha256(inhalt.encode("utf-8")).hexdigest())
         self.notizen.append(Notiz(f"{pfad}.md", kopf + inhalt))
@@ -268,12 +273,12 @@ class _Bauer:
                 block.append(f"- {self.link(unterpfad)} – {_maskiert(gruppe)}: {len(teil)} Dateien")
                 self.seite(unterpfad, f"{titel}, Unterordner {_maskiert(gruppe)}", pfad, None, [
                     *self.diagramm(diagramm.bereich(self.graph, list(teil))), *self.tabelle(teil, wurzel),
-                    *_gruende_zeilen(gruppen[gruppe].values()), *self.unlesbar_zeilen(teil, wurzel)])
+                    *_gruende_zeilen(gruppen[gruppe].values()), *self.unlesbar_zeilen(teil, wurzel)], space)
         elif zeilen:
             block += self.tabelle(zeilen, wurzel)
         block += _gruende_zeilen(dateien.values())
         block += self.unlesbar_zeilen(zeilen, wurzel)
-        self.seite(pfad, titel, zurueck, self.absatz(f"bereich:{space}/{name}", dateien.values()), block)
+        self.seite(pfad, titel, zurueck, self.absatz(f"bereich:{space}/{name}", dateien.values()), block, space)
 
     def space(self, space: str, pfad: str, bereiche: Mapping[str, Mapping[str, Eintrag]],
               alle: Collection[Eintrag]) -> None:
@@ -292,7 +297,8 @@ class _Bauer:
         if ohne_code:
             einzeln = ", ".join(f"{_maskiert(b)} ({n} Dateien)" for b, n in sorted(ohne_code.items()))
             block += ["", f"Ordner ohne Code, deshalb ohne Seite: {einzeln}"]
-        self.seite(pfad, f"Space {_maskiert(space)}", f"{AUFBAU}/{SYSTEM}", self.absatz(f"space:{space}", alle), block)
+        self.seite(pfad, f"Space {_maskiert(space)}", f"{AUFBAU}/{SYSTEM}", self.absatz(f"space:{space}", alle), block,
+                   space)
 
     def system(self, dateien: Mapping[str, Mapping[str, Eintrag]], bereich: Mapping[str, str]) -> None:
         block = self.diagramm(diagramm.system(self.graph, list(dateien)),
@@ -329,13 +335,15 @@ class _Bauer:
 def bauen(dateien: Mapping[str, Mapping[str, Eintrag]], bereich: Mapping[str, str],
           texte: Mapping[str, Mapping[str, str]], graph: Graph, *, stand_hinweis: str,
           wurzeln: Mapping[str, str] = {}, ordner: str = "Doku",
-          nicht_erfasst: Mapping[str, Mapping[str, Mapping[str, int]]] = {}) -> list[Notiz]:
+          nicht_erfasst: Mapping[str, Mapping[str, Mapping[str, int]]] = {},
+          stand_je_space: Mapping[str, str] = {}) -> list[Notiz]:
     """Alle Aufbau-Seiten, sortiert nach `rel` (relativ zum Notizordner), fertig fuer `notizen_schreiben(zusatz=...)`.
 
     `dateien`: Space -> `rel` -> Eintrag; `bereich`: `rel` -> Bereich; `texte`: Kennung der Stufe -> `{"kurz", "text"}`;
     `wurzeln`: Space -> Wurzelpfad, damit Dateinamen relativ dazu stehen; `ordner`: der Notizordner in den Links
-    (`konfig.rowboat_notizen`); `nicht_erfasst`: Space -> Bereich -> Endung -> Zahl (`einheiten.nicht_erfasst`)."""
-    bauer = _Bauer(texte, graph, stand_hinweis, wurzeln, ordner, nicht_erfasst)
+    (`konfig.rowboat_notizen`); `nicht_erfasst`: Space -> Bereich -> Endung -> Zahl (`einheiten.nicht_erfasst`);
+    `stand_je_space`: Space -> Stand-Hinweis seiner Seiten, sonst gilt `stand_hinweis` wie auf der Systemseite."""
+    bauer = _Bauer(texte, graph, stand_hinweis, wurzeln, ordner, nicht_erfasst, stand_je_space)
     bauer.system(dateien, bereich)
     return sorted(bauer.notizen, key=lambda n: n.rel)
 

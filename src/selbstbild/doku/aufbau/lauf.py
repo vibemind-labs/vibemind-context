@@ -78,6 +78,7 @@ MAX_KENNUNGEN = 20  # zurueckgestellte Stufen, die `status` beim Namen nennt
 FEHLVERSUCH = ("ungueltig:", "unsauber:")  # nur diese Gruende liegen an der Datei oder Stufe selbst
 STUFEN = "_stufen"  # Kennung der Stand-Datei der Stufen
 LETZTER_TEXT = "stufe-letzter-text"  # Art im Antwort-Speicher, dazu die Kennung der Stufe
+UNVOLLSTAENDIG = ", unvollständig"  # Zusatz der Karte nach einem teilweise gescheiterten Bau
 _COMMIT_IM_HINWEIS = re.compile(r" [0-9a-f]{7}(?=(?:, unvollständig)?$)")
 
 Melden = Callable[[str], None]
@@ -171,6 +172,24 @@ def _repo_hinweise(e: AufbauEinstellung, hb: Hauptbaum) -> dict[str, str]:
     """Repo mit mindestens einer gewaehlten Space-Wurzel -> Hinweis mit Commit-Kennung, z. B. `Hauptzweig 1a2b3c4`."""
     return {karte._repo_von(hb, space): karte._als_bau(Graph(), {}, dataclasses.replace(e, spaces=(space,)), hb).hinweis
             for space in e.spaces}
+
+
+def _seiten_staende(e: AufbauEinstellung, hb: Hauptbaum, karten_hinweis: str) -> tuple[str, dict[str, str]]:
+    """(Hinweis der Systemseite, Space -> Hinweis seiner Seiten), ohne Commit-Kennungen.
+
+    Die Karte nennt nur das Repo des ersten Space; andere Spaces koennen in Repos mit anderem Bezugszweig liegen. Stammt
+    die Karte nicht vom Hauptbaum (Karte des Loops, keine Karte), gilt ihr Hinweis fuer alle Seiten."""
+    allgemein = seiten_hinweis(karten_hinweis)
+    zusatz = UNVOLLSTAENDIG if karten_hinweis.endswith(UNVOLLSTAENDIG) else ""
+    if not e.spaces or karten_hinweis.removesuffix(zusatz) != karte._als_bau(Graph(), {}, e, hb).hinweis:
+        return allgemein, {}
+    je_repo = {repo: seiten_hinweis(hinweis) for repo, hinweis in _repo_hinweise(e, hb).items()}
+    je_space = {space: je_repo[karte._repo_von(hb, space)] for space in sorted(set(e.spaces))}
+    anzahl = Counter(je_space.values())
+    meist = min(anzahl, key=lambda h: (-anzahl[h], h))
+    andere = ", ".join(f"{space} ({h})" for space, h in je_space.items() if h != meist)
+    return (f"{meist}{f', außer {andere}' if andere else ''}{zusatz}",
+            {space: f"{h}{zusatz}" for space, h in je_space.items()})
 
 
 def _bezug(e: AufbauEinstellung, repo: str, checkout: Path) -> str | None:
@@ -668,14 +687,15 @@ class _Schritt:
                  if s.kennung in self.stufen_stand}
         if self.speicher_unlesbar:  # sonst verloeren die abgelegten Seiten ihre Absaetze
             return
+        allgemein, je_space = _seiten_staende(self.e, self.hb, karten_hinweis)
         notizen = seiten.bauen(
-            self.dateien, self.bereich, texte, graph, stand_hinweis=seiten_hinweis(karten_hinweis),
+            self.dateien, self.bereich, texte, graph, stand_hinweis=allgemein, stand_je_space=je_space,
             wurzeln={s: self.hb.konfig.spaces[s].wurzel for s in self.e.spaces}, ordner=self.konfig.rowboat_notizen,
             nicht_erfasst={s: nicht_erfasst(
                 self.hb.wurzel, self.hb.konfig.spaces[s].wurzel, self.e, ausschluss_namen=self.konfig.ausschluss_namen,
                 ausschluss_pfade=self.konfig.ausschluss_pfade) for s in self.e.spaces})
         hinweise = _repo_hinweise(self.e, self.hb)
-        zusatz = ", unvollständig" if karten_hinweis.endswith(", unvollständig") else ""
+        zusatz = UNVOLLSTAENDIG if karten_hinweis.endswith(UNVOLLSTAENDIG) else ""
         zustand = seiten.zustand_zeilen(self.dateien, {r: _abweichung(self.konfig, self.e, r) for r in hinweise},
                                         self.zurueckgestellte_stufen())
         zustand += [f"- Dokumentierter Stand {seiten._maskiert(r) or seiten.AUSSEN}: {hinweise[r]}{zusatz}"
@@ -769,10 +789,10 @@ def _bereiche(stand: Mapping[str, Eintrag], heute: Sequence[Einheit], wurzel: st
 
 
 def _freigegeben(stand: dict[str, Eintrag]) -> dict[str, Eintrag]:
-    """Derselbe Stand; was an einer kleineren Laengengrenze als der heutigen gescheitert ist, steht wieder offen und
-    zaehlt von vorn. Alles andere Zurueckgestellte wartet weiter auf einen neuen Fingerabdruck."""
+    """Derselbe Stand; was an einer strengeren Regel als der heutigen gescheitert ist (`grund_ueberholt`), steht wieder
+    offen und zaehlt von vorn. Alles andere Zurueckgestellte wartet weiter auf einen neuen Fingerabdruck."""
     for name, x in stand.items():
-        if x.zustand == "zurueckgestellt" and beschreiber.laenge_ueberholt(x.grund):
+        if x.zustand == "zurueckgestellt" and beschreiber.grund_ueberholt(x.grund):
             stand[name] = dataclasses.replace(x, zustand="offen", grund=None, fehlversuche=0)
     return stand
 
